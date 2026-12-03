@@ -1,8 +1,8 @@
 # ASD-for-HRI
 [![Quality](https://github.com/adriandavidauer/ASD-for-HRI/actions/workflows/quality.yml/badge.svg)](https://github.com/adriandavidauer/ASD-for-HRI/actions/workflows/quality.yml)
 <!-- badges:start -->
-[![Ruff linting issues](https://img.shields.io/badge/Ruff%20linting%20issues-41%20issues-yellow)](https://github.com/adriandavidauer/ASD-for-HRI/actions/runs/45854007846)
-[![Docstring coverage](https://img.shields.io/badge/Docstring%20coverage-94.6%25-brightgreen)](https://github.com/adriandavidauer/ASD-for-HRI/actions/runs/45854007846)
+[![Ruff linting issues](https://img.shields.io/badge/Ruff%20linting%20issues-41%20issues-yellow)](https://github.com/adriandavidauer/ASD-for-HRI/actions/runs/47133477217)
+[![Docstring coverage](https://img.shields.io/badge/Docstring%20coverage-94.9%25-brightgreen)](https://github.com/adriandavidauer/ASD-for-HRI/actions/runs/47133477217)
 [![Test coverage](https://img.shields.io/badge/Test%20coverage-76%25-green)](https://github.com/adriandavidauer/ASD-for-HRI/actions/runs/45854007923)
 <!-- badges:end -->
 
