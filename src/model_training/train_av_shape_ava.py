@@ -1,0 +1,340 @@
+r"""Train the audio-visual landmark models on AVA-ActiveSpeaker (#139, stage 2 of #103).
+
+Input: the ``<video_id>.npz`` landmark files of ``extract_ava_landmarks`` (#92) and the AVA
+train videos for their audio. Every row (video frame, face) gets the audio features of its
+frame (``asd4hri.av.frame_audio_features``: the audio that ends at the frame time), computed once
+per video and cached in ``--audio_dir``.
+
+The model (``buildCausalAVFeatureLSTM``) starts from the fine-tuned visual model
+(``<Lip|Face>ShapeCausal_ava``) with the audio switched off (``init_av_from_visual``), so it
+starts exactly at the visual model. Training is as in ``finetune_causal_shape_ava`` (random-length
+crops of the tracks, same held-out videos, early stopping on held-out per-frame AP), plus:
+
+* **mismatched audio:** with probability ``--neg_prob`` a crop gets the audio of a random other
+  track (another time or video) and all its labels become 0. A face only speaks if its lips
+  move *with this audio*, which forces the model to learn synchrony, not "speech present".
+* **gain:** a random offset on the log-energy coefficient of every audio row, as from a
+  louder or quieter recording.
+
+Besides the held-out AP with the true audio, the report gives the AP with mismatched audio
+(should drop if the model uses synchrony) and the visual model's AP.
+
+Usage (from the repo root, in the image, GPU optional)::
+
+    python -m src.model_training.train_av_shape_ava /train/ava_train_landmarks_p2 \\
+        /data/ava_train/videos -f LipShape -o out/ --audio_dir /train/ava_train_audio
+"""
+
+import argparse
+import json
+import multiprocessing
+from pathlib import Path
+
+import numpy as np
+
+from asd4hri.av import FRAME_AUDIO_CEPS, FRAME_AUDIO_DIMS, frame_audio_features, load_audio
+
+from .finetune_causal_shape_ava import LIP, MAX_GAP, TrackCrops, split_videos
+
+ENERGY = np.arange(0, FRAME_AUDIO_DIMS, FRAME_AUDIO_CEPS)    # log-energy column of each row
+
+
+def video_audio_features(video_path, frames, fps):
+    """Audio features of the given video frames.
+
+    Args:
+        video_path: The video.
+        frames: Video frame indices.
+        fps: Video frame rate.
+
+    Returns:
+        numpy.ndarray: ``(len(frames), FRAME_AUDIO_DIMS)`` float32.
+    """
+    audio = load_audio(video_path)
+    return np.stack([frame_audio_features(audio, f / fps, fps) for f in frames])
+
+
+def _cache_one(job):
+    """Compute and save the audio features of one video (worker of ``cache_audio``).
+
+    Args:
+        job: ``(landmark_npz, video_path, out_path)``.
+
+    Returns:
+        str: The video id.
+    """
+    npz, video, out = job
+    d = np.load(npz)
+    frames = np.unique(d['frame'])
+    feats = video_audio_features(video, frames, float(d['fps']))
+    np.savez(out, frame=frames, features=feats)
+    return Path(npz).stem
+
+
+def cache_audio(files, video_dir, audio_dir, workers=8):
+    """Audio features of every video with landmarks, cached as ``<audio_dir>/<id>.npz``.
+
+    Args:
+        files: Landmark ``.npz`` files.
+        video_dir: Folder with the videos (any extension).
+        audio_dir: Cache folder.
+        workers: Parallel processes.
+
+    Raises:
+        FileNotFoundError: If a video is missing.
+    """
+    audio_dir = Path(audio_dir)
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    videos = {p.stem: p for p in Path(video_dir).iterdir()}
+    jobs = []
+    for f in files:
+        out = audio_dir / f'{f.stem}.npz'
+        if out.is_file():
+            continue
+        if f.stem not in videos:
+            raise FileNotFoundError(f'no video for {f.stem} in {video_dir}')
+        jobs.append((str(f), str(videos[f.stem]), str(out)))
+    with multiprocessing.Pool(workers) as pool:
+        for n, vid in enumerate(pool.imap_unordered(_cache_one, jobs), 1):
+            print(f'audio {n}/{len(jobs)} {vid}', flush=True)
+
+
+def load_av_tracks(files, feature_type, audio_dir):
+    """Split the rows of some videos into per-entity tracks with their audio.
+
+    Args:
+        files: Landmark ``.npz`` files.
+        feature_type: 'LipShape' (points 48-67) or 'FaceShape' (all 68).
+        audio_dir: Folder of ``cache_audio``.
+
+    Returns:
+        list: ``(x, a, y)`` per track: normalised landmarks ``(T, landmarks, 2)``, audio
+        features ``(T, FRAME_AUDIO_DIMS)`` and labels ``(T,)``, all float32, in frame order.
+    """
+    from asd4hri.models import normalize_shape_frames
+    tracks = []
+    for path in files:
+        d = np.load(path)
+        audio = np.load(Path(audio_dir) / f'{Path(path).stem}.npz')
+        lookup = np.searchsorted(audio['frame'], d['frame'])
+        a_all = audio['features'][lookup]
+        points = d['landmarks'][:, LIP] if feature_type == 'LipShape' else d['landmarks']
+        x_all = normalize_shape_frames(points)
+        for entity in np.unique(d['entity']):
+            rows = np.flatnonzero(d['entity'] == entity)
+            rows = rows[np.argsort(d['frame'][rows], kind='stable')]
+            cuts = np.flatnonzero(np.diff(d['frame'][rows]) > MAX_GAP) + 1
+            for part in np.split(rows, cuts):
+                tracks.append((x_all[part], a_all[part], d['label'][part].astype(np.float32)))
+    return tracks
+
+
+class AVTrackCrops(TrackCrops):
+    """``TrackCrops`` with the audio of each crop, mismatched audio as negatives and gain.
+
+    Args:
+        tracks: ``(x, a, y)`` per track (``load_av_tracks``).
+        batch_size: Crops per batch.
+        max_len: Longest crop.
+        neg_prob: Probability that a crop gets the audio of another track (labels 0).
+        gain_std: Standard deviation of the log-energy offset.
+        seed: Seed of the generator.
+    """
+
+    def __init__(self, tracks, batch_size=64, max_len=256, neg_prob=0.3, gain_std=1.0, seed=0):
+        """Sort the tracks by length for the per-length sampling."""
+        super().__init__([((x, a), y) for x, a, y in tracks], batch_size, max_len, seed)
+        self.neg_prob, self.gain_std = neg_prob, gain_std
+
+    def _crop(self, length, exclude=None):
+        """A random track index of at least ``length`` frames and a start in it.
+
+        Args:
+            length: Crop length.
+            exclude: A track index not to pick.
+
+        Returns:
+            tuple: ``(track index, start)``.
+        """
+        rng = self.rng
+        first = int(np.searchsorted(self.lengths, length))
+        weights = (self.lengths[first:] - length + 1).astype(np.float64)
+        while True:
+            i = first + int(rng.choice(len(weights), p=weights / weights.sum()))
+            if i != exclude or len(weights) == 1:
+                return i, int(rng.integers(0, self.lengths[i] - length + 1))
+
+    def batch(self):
+        """One batch.
+
+        Returns:
+            tuple: ``((x, a), y)`` of shapes ``(B, L, landmarks, 2)``, ``(B, L, audio)`` and
+            ``(B, L, 1)``.
+        """
+        rng = self.rng
+        length = int(np.exp(rng.uniform(0, np.log(self.max_len + 1))))
+        length = max(1, min(length, self.max_len))
+        xb, ab, yb = [], [], []
+        for _ in range(self.batch_size):
+            i, start = self._crop(length)
+            (x, a), y = self.tracks[i]
+            x, a, y = x[start:start + length], a[start:start + length].copy(), y[start:start + length]
+            if rng.random() < self.neg_prob:
+                j, other = self._crop(length, exclude=i)
+                a = self.tracks[j][0][1][other:other + length].copy()
+                y = np.zeros_like(y)
+            if self.gain_std:
+                a[:, ENERGY] += rng.normal(0, self.gain_std)
+            xb.append(x)
+            ab.append(a)
+            yb.append(y)
+        return (np.stack(xb), np.stack(ab)), np.stack(yb)[..., None]
+
+
+def predict_av_tracks(model, tracks, batch_frames=200_000, mismatch_seed=None):
+    """Causal per-frame scores of whole tracks.
+
+    Args:
+        model: Causal audio-visual Keras model.
+        tracks: ``(x, a, y)`` per track.
+        batch_frames: Upper bound of frames (padded) per model call.
+        mismatch_seed: If given, every track gets the audio of another track of at least its
+            length (its labels are kept, to measure how much the score depends on the audio).
+
+    Returns:
+        tuple: ``(scores, labels)``: concatenated per-frame scores and labels.
+    """
+    audio = [t[1] for t in tracks]
+    if mismatch_seed is not None:
+        rng = np.random.default_rng(mismatch_seed)
+        lengths = np.array([len(a) for a in audio])
+        swapped = []
+        for k, a in enumerate(audio):
+            longer = np.flatnonzero((lengths >= len(a)) & (np.arange(len(audio)) != k))
+            j = int(rng.choice(longer)) if len(longer) else k
+            start = int(rng.integers(0, lengths[j] - len(a) + 1))
+            swapped.append(audio[j][start:start + len(a)])
+        audio = swapped
+    order = np.argsort([len(t[2]) for t in tracks])
+    scores, labels = [], []
+    i = 0
+    while i < len(order):
+        n = 1
+        while i + n < len(order) and (n + 1) * len(tracks[order[i + n]][2]) <= batch_frames:
+            n += 1
+        group = order[i:i + n]
+        longest = len(tracks[group[-1]][2])
+        x = np.zeros((len(group), longest) + tracks[group[0]][0].shape[1:], np.float32)
+        a = np.zeros((len(group), longest, audio[0].shape[1]), np.float32)
+        for k, j in enumerate(group):
+            x[k, :len(tracks[j][2])] = tracks[j][0]
+            a[k, :len(tracks[j][2])] = audio[j]
+        out = model.predict([x, a], batch_size=len(group), verbose=0)[..., 0]
+        for k, j in enumerate(group):
+            scores.append(out[k, :len(tracks[j][2])])
+            labels.append(tracks[j][2])
+        i += n
+    return np.concatenate(scores), np.concatenate(labels)
+
+
+def main():
+    """Train, keep the best model by held-out per-frame AP, write a JSON report."""
+    p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    p.add_argument('landmark_dir', help='folder with the .npz files of extract_ava_landmarks')
+    p.add_argument('video_dir', help='AVA train videos (for the audio)')
+    p.add_argument('-f', '--feature_type', choices=['LipShape', 'FaceShape'], default='LipShape')
+    p.add_argument('-o', '--out_dir', default='.')
+    p.add_argument('--audio_dir', required=True, help='cache of the audio features')
+    p.add_argument('-e', '--epochs', type=int, default=60)
+    p.add_argument('--steps', type=int, default=1000, help='batches per epoch')
+    p.add_argument('-b', '--batch_size', type=int, default=64)
+    p.add_argument('--max_len', type=int, default=256)
+    p.add_argument('--lr', type=float, default=3e-4)
+    p.add_argument('--neg_prob', type=float, default=0.3)
+    p.add_argument('--gain_std', type=float, default=1.0)
+    p.add_argument('--audio_embed', type=int, default=16)
+    p.add_argument('--workers', type=int, default=8)
+    p.add_argument('-s', '--seed', type=int, default=42)
+    args = p.parse_args()
+
+    files = sorted(f for f in Path(args.landmark_dir).glob('*.npz') if '.part' not in f.name)
+    cache_audio(files, args.video_dir, args.audio_dir, args.workers)
+
+    import keras
+    from sklearn.metrics import average_precision_score
+
+    from asd4hri.asd import load_vvad_classifier
+    from asd4hri.models import buildCausalAVFeatureLSTM, init_av_from_visual
+
+    keras.utils.set_random_seed(args.seed)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name = f'{args.feature_type}AV_ava'
+    train_files, val_files = split_videos(files)
+    train = load_av_tracks(train_files, args.feature_type, args.audio_dir)
+    val = load_av_tracks(val_files, args.feature_type, args.audio_dir)
+    num_landmarks = train[0][0].shape[1]
+    print(f'{len(train_files)} train videos / {len(train)} tracks / '
+          f'{sum(len(t[2]) for t in train)} frames; {len(val_files)} held-out videos / '
+          f'{len(val)} tracks', flush=True)
+
+    train_audio = np.concatenate([t[1] for t in train])
+    visual, _ = load_vvad_classifier(f'{args.feature_type}Causal_ava')
+    model = buildCausalAVFeatureLSTM(num_landmarks, FRAME_AUDIO_DIMS, args.audio_embed,
+                                     audio_mean=train_audio.mean(0), audio_var=train_audio.var(0))
+    init_av_from_visual(model, visual)
+    model.compile(loss='binary_crossentropy', optimizer=keras.optimizers.Adam(args.lr),
+                  metrics=['accuracy'])
+    best_path = out_dir / f'{name}.keras'
+
+    def held_out_ap(mismatch_seed=None):
+        """Per-frame average precision on the held-out tracks.
+
+        Args:
+            mismatch_seed: Mismatched audio (see ``predict_av_tracks``).
+
+        Returns:
+            float: The AP.
+        """
+        scores, labels = predict_av_tracks(model, val, mismatch_seed=mismatch_seed)
+        return float(average_precision_score(labels, scores))
+
+    class HeldOutAP(keras.callbacks.Callback):
+        """Logs ``val_ap`` and ``val_ap_mismatched`` after every epoch."""
+
+        def on_epoch_end(self, epoch, logs=None):
+            """Add the held-out per-frame APs to the logs."""
+            logs['val_ap'] = held_out_ap()
+            logs['val_ap_mismatched'] = held_out_ap(mismatch_seed=0)
+
+    initial = held_out_ap()
+    print(f'held-out AP at the start (= visual model): {initial:.4f}', flush=True)
+    callbacks = [
+        HeldOutAP(),
+        keras.callbacks.ReduceLROnPlateau(monitor='val_ap', mode='max', factor=0.3, patience=5,
+                                          min_lr=1e-5),
+        keras.callbacks.EarlyStopping(monitor='val_ap', mode='max', patience=12,
+                                      restore_best_weights=True),
+        keras.callbacks.ModelCheckpoint(str(best_path), monitor='val_ap', mode='max',
+                                        save_best_only=True),
+        keras.callbacks.CSVLogger(str(out_dir / f'{name}_history.csv')),
+    ]
+    crops = AVTrackCrops(train, args.batch_size, args.max_len, args.neg_prob, args.gain_std,
+                         seed=args.seed)
+    model.fit(iter(crops), steps_per_epoch=args.steps, epochs=args.epochs,
+              callbacks=callbacks, verbose=2)
+
+    model = keras.models.load_model(str(best_path))
+    report = {
+        'feature_type': args.feature_type, 'params': int(model.count_params()),
+        'train_videos': len(train_files), 'held_out_videos': [f.stem for f in val_files],
+        'held_out_ap_visual': initial, 'held_out_ap': held_out_ap(),
+        'held_out_ap_mismatched_audio': held_out_ap(mismatch_seed=0), 'args': vars(args),
+    }
+    with open(out_dir / f'{name}_report.json', 'w') as f:
+        json.dump(report, f, indent=2)
+    print(json.dumps({k: v for k, v in report.items() if k != 'held_out_videos'}), flush=True)
+
+
+if __name__ == '__main__':
+    main()

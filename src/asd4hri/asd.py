@@ -44,7 +44,7 @@ from tqdm import tqdm
 # local imports
 from .processors import *
 from .timing import StageTimer, NULL_TIMER
-from .av import AV_PREFIX, AVClassifier, av_architectures
+from .av import AV_PREFIX, AVClassifier, av_architectures, frame_audio_features
 from .models import StreamingFeatureLSTM, normalize_shape_frames
 from .vad import GATE_MODES, VAD_OPTIONS, VoiceActivity, gate
 
@@ -55,12 +55,16 @@ __author__      = 'Adrian Auer'
 Architecture_Options = ['VVAD-LRS3-LSTM', 'CNN2Plus1D', 'CNN2Plus1D_Filters', 'CNN2Plus1D_Layers',
                         'CNN2Plus1D_Light', 'LipShape', 'FaceShape',
                         'LipShapeCausal', 'FaceShapeCausal',
-                        'LipShapeCausal_ava', 'FaceShapeCausal_ava']
+                        'LipShapeCausal_ava', 'FaceShapeCausal_ava',
+                        'LipShapeAV_ava', 'FaceShapeAV_ava']
 
 # Causal landmark models (#45): one prediction per frame from that frame and the frames before.
 # The ``_ava`` ones are fine-tuned on AVA-ActiveSpeaker (#92).
 Causal_Architectures = ['LipShapeCausal', 'FaceShapeCausal',
-                        'LipShapeCausal_ava', 'FaceShapeCausal_ava']
+                        'LipShapeCausal_ava', 'FaceShapeCausal_ava',
+                        'LipShapeAV_ava', 'FaceShapeAV_ava']
+# Causal landmark models that also take the audio of each frame (#139); streaming only
+AV_Shape_Architectures = ['LipShapeAV_ava', 'FaceShapeAV_ava']
 Causal_Modes = ['streaming', 'window']
 
 FaceDetector_Options = ['YuNet', 'HaarCascade', 'RetinaFace', 'InsightFace', 'YOLOv10-Face']
@@ -142,6 +146,10 @@ class ClassifyVVAD(Processor):
 
         ``timer`` is an optional ``StageTimer`` that records the time of every step (#76).
         Asserts that ``architecture`` is in ``Architecture_Options``.
+
+        Raises:
+            ValueError: If an audio-visual landmark model gets a ``causal_mode`` other than
+                'streaming'.
         """
         super(ClassifyVVAD, self).__init__()
         self.timer = timer or NULL_TIMER
@@ -151,6 +159,12 @@ class ClassifyVVAD(Processor):
         self.classifier, input_size = load_vvad_classifier(architecture)
         self.causal = architecture in Causal_Architectures
         self.causal_mode = causal_mode
+        # audio-visual landmark model (#139): also gets the audio of each frame (set_audio,
+        # timestamp); only streamed, the numpy LSTM shares the frame's audio among the faces
+        self.uses_audio = architecture in AV_Shape_Architectures
+        if self.uses_audio and causal_mode != 'streaming':
+            raise ValueError(f"{architecture} only supports causal_mode='streaming'")
+        self.audio, self.fps, self.timestamp = np.zeros(0, np.int16), 25.0, None
         if self.causal:
             # one prediction per frame: the stride and the fixed sample length don't apply
             input_size = (window_size,) + tuple(input_size[1:])
@@ -158,13 +172,18 @@ class ClassifyVVAD(Processor):
             self.stream = StreamingFeatureLSTM(self.classifier) if causal_mode == 'streaming' else None
             # compiled once for any batch size and length; eager Keras calls cost ~20 ms each
             num_landmarks = input_size[1]
-            self._window_fn = tf.function(
-                lambda x: self.classifier(x, training=False),
-                input_signature=[tf.TensorSpec([None, None, num_landmarks, 2], tf.float32)])
+            if not self.uses_audio:
+                self._window_fn = tf.function(
+                    lambda x: self.classifier(x, training=False),
+                    input_signature=[tf.TensorSpec([None, None, num_landmarks, 2], tf.float32)])
             self.missed = {}
             self.max_consecutive_empty = max_consecutive_empty
         # Dummy predict to fully initialize
-        self.classifier(np.zeros((1,) + tuple(input_size)))
+        if self.uses_audio:
+            audio_dims = self.classifier.inputs[1].shape[-1]
+            self.classifier([np.zeros((1, 1) + tuple(input_size[1:])), np.zeros((1, 1, audio_dims))])
+        else:
+            self.classifier(np.zeros((1,) + tuple(input_size)))
 
         self.class_names = get_class_names('VVAD_LRS3')
         self.is_shape = 'Shape' in architecture
@@ -243,8 +262,13 @@ class ClassifyVVAD(Processor):
         keys = list(ids) if ids is not None else list(range(n))
         frames = [normalize_shape_frames(f) for f in features]
         if self.causal_mode == 'streaming':
+            audio = None
+            if self.uses_audio and n:
+                with timer.stage('audio'):
+                    audio = self.stream.embed_audio(
+                        frame_audio_features(self.audio, self.timestamp or 0.0, self.fps))
             with timer.stage('model', n):
-                scores = list(self.stream.step(np.stack(frames), keys)) if n else []
+                scores = list(self.stream.step(np.stack(frames), keys, audio)) if n else []
             # forget entities that have been missing for max_consecutive_empty calls
             for key in keys:
                 self.missed[key] = 0
@@ -269,6 +293,16 @@ class ClassifyVVAD(Processor):
                         scores[k] = float(score)
         with timer.stage('average', n):
             return self.avg(self.buffer_predictions([float(s) for s in scores], ids))
+
+    def set_audio(self, audio, fps):
+        """Give an audio-visual landmark model the audio track (#139).
+
+        Args:
+            audio: int16 samples, 16 kHz mono; None or empty for silence.
+            fps: Video frame rate.
+        """
+        self.audio = np.zeros(0, np.int16) if audio is None else np.asarray(audio, np.int16)
+        self.fps = float(fps)
 
     def reset(self):
         """Clear the temporal state: the feature buffers and the prediction averaging window."""
@@ -408,7 +442,8 @@ class ASD(Processor):
                                    audio_fallback=audio_fallback, timer=self.timer)
             self.classifier = None
         else:
-            self.classifier = AddClassAndScoreToBoxes(ClassifyVVAD(**self.vvad_args), class_names=corrected_class_names, decision_threshold=decision_threshold)
+            self.vvad = ClassifyVVAD(**self.vvad_args)
+            self.classifier = AddClassAndScoreToBoxes(self.vvad, class_names=corrected_class_names, decision_threshold=decision_threshold)
         
 
         self.class_names.append('No Prediction yet')
@@ -424,6 +459,8 @@ class ASD(Processor):
         """
         if self.av is not None:
             self.av.set_audio(audio, fps)
+        if self.classifier is not None and self.vvad.uses_audio:
+            self.vvad.set_audio(audio, fps)
         if self.vad is not None:
             self.vad.set_audio(audio)
 
@@ -434,7 +471,8 @@ class ASD(Processor):
         Returns:
             bool: True if ``set_audio`` should be given the audio.
         """
-        return self.av is not None or self.vad is not None
+        return (self.av is not None or self.vad is not None
+                or (self.classifier is not None and self.vvad.uses_audio))
 
     def _gate(self, boxes2D, timestamp):
         """Gate the scores of all faces of the frame with its speech probability.
@@ -504,6 +542,7 @@ class ASD(Processor):
                     cropped_images = self.crop(image, boxes2D)
 
                 # call classifyVVAD for the whole batch of faces; it times its own steps
+                self.vvad.timestamp = timestamp
                 boxes2D = self.classifier(cropped_images, boxes2D, ids)
 
             if self.vad is not None and timestamp is not None:

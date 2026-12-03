@@ -105,6 +105,72 @@ def buildCausalFeatureLSTM(num_landmarks, lstm_dims=32, dense_dims=512, **kwargs
     return model
 
 
+def buildCausalAVFeatureLSTM(num_landmarks, audio_dims=52, audio_embed=16, lstm_dims=32,
+                             dense_dims=512, audio_mean=None, audio_var=None):
+    """Build the causal audio-visual landmark LSTM (#139).
+
+    ``buildCausalFeatureLSTM`` with a second input: the audio features of each frame
+    (``asd4hri.av.frame_audio_features``), normalised with fixed statistics, embedded by a ReLU
+    dense layer and concatenated with the frame's landmarks before the LSTM. Still causal and
+    for any input length.
+
+    Args:
+        num_landmarks: Number of landmarks per frame (20 for lips, 68 for the whole face).
+        audio_dims: Audio features per frame.
+        audio_embed: Units of the audio embedding.
+        lstm_dims: Number of LSTM units.
+        dense_dims: Number of units of the ReLU dense layer.
+        audio_mean: Per-feature mean of the training audio, or None for 0.
+        audio_var: Per-feature variance of the training audio, or None for 1.
+
+    Returns:
+        keras.Model: Inputs ``(batch, time, num_landmarks, 2)`` and ``(batch, time,
+        audio_dims)``, output ``(batch, time, 1)`` speaking probabilities. Compiled with Adam
+        and binary cross-entropy.
+    """
+    import keras
+    import numpy as np
+    from keras import layers
+
+    mean = np.zeros(audio_dims, np.float32) if audio_mean is None else audio_mean
+    var = np.ones(audio_dims, np.float32) if audio_var is None else audio_var
+    landmarks = keras.Input(shape=(None, num_landmarks, 2), name='landmarks')
+    audio = keras.Input(shape=(None, audio_dims), name='audio')
+    x = layers.Reshape((-1, num_landmarks * 2))(landmarks)
+    a = layers.Normalization(mean=mean, variance=var, name='audio_norm')(audio)
+    a = layers.Dense(audio_embed, activation='relu', name='audio_dense')(a)
+    x = layers.Concatenate(name='fuse')([x, a])
+    x = layers.LSTM(lstm_dims, return_sequences=True, name='lstm')(x)
+    x = layers.BatchNormalization(name='bn')(x)
+    x = layers.Dense(dense_dims, activation='relu', name='dense')(x)
+    outputs = layers.Dense(1, activation='sigmoid', name='out')(x)
+    model = keras.Model([landmarks, audio], outputs, name=f'CausalAVFeatureLSTM_{num_landmarks}')
+    model.compile(loss='binary_crossentropy', optimizer=keras.optimizers.Adam(1e-3),
+                  metrics=['accuracy'])
+    return model
+
+
+def init_av_from_visual(av_model, visual_model):
+    """Start an audio-visual landmark LSTM from a trained visual one (#139).
+
+    Copies the LSTM, batch-norm and dense weights. The LSTM's input rows of the audio embedding
+    are set to 0, so the new model gives exactly the visual model's outputs until training
+    changes them.
+
+    Args:
+        av_model: From ``buildCausalAVFeatureLSTM``.
+        visual_model: A trained ``buildCausalFeatureLSTM`` with the same landmarks and units.
+    """
+    import numpy as np
+    kernel, recurrent, bias = visual_model.get_layer('lstm').get_weights()
+    av_kernel = av_model.get_layer('lstm').get_weights()[0]
+    new_kernel = np.zeros_like(av_kernel)
+    new_kernel[:kernel.shape[0]] = kernel
+    av_model.get_layer('lstm').set_weights([new_kernel, recurrent, bias])
+    for name in ('bn', 'dense', 'out'):
+        av_model.get_layer(name).set_weights(visual_model.get_layer(name).get_weights())
+
+
 def normalize_shape_frames(landmarks):
     """Normalize landmarks frame by frame, using no information from other frames (#45).
 
@@ -149,24 +215,54 @@ class StreamingFeatureLSTM:
         self.w1, self.b1 = model.get_layer('dense').get_weights()
         self.w2, self.b2 = model.get_layer('out').get_weights()
         self.states = {}
+        # audio-visual model (#139): the audio embedding of the frame, shared by all faces
+        self.audio = 'audio_dense' in [layer.name for layer in model.layers]
+        if self.audio:
+            norm = model.get_layer('audio_norm')
+            mean = np.asarray(norm.mean, np.float32).reshape(-1)
+            std = np.sqrt(np.asarray(norm.variance, np.float32).reshape(-1))
+            self.audio_mean, self.audio_std = mean, np.maximum(std, 1e-7)
+            self.wa, self.ba = model.get_layer('audio_dense').get_weights()
+
+    def embed_audio(self, features):
+        """Audio embedding of one frame, computed once and shared by all its faces.
+
+        Args:
+            features: ``(audio_dims,)`` audio features of the frame.
+
+        Returns:
+            numpy.ndarray: ``(audio_embed,)`` float32.
+        """
+        import numpy as np
+        x = (np.asarray(features, np.float32) - self.audio_mean) / self.audio_std
+        return np.maximum(0.0, x @ self.wa + self.ba).astype(np.float32)
 
     @staticmethod
     def _sigmoid(x):
         import numpy as np
         return 1.0 / (1.0 + np.exp(-x))
 
-    def step(self, frames, ids):
+    def step(self, frames, ids, audio=None):
         """Advance the given entities by one frame.
 
         Args:
             frames: Array ``(n, num_landmarks, 2)`` of normalized landmarks, one per entity.
             ids: Entity ids, one per frame.
+            audio: For an audio-visual model, the frame's audio embedding (``embed_audio``),
+                the same for every entity.
 
         Returns:
             numpy.ndarray: ``(n,)`` speaking probabilities for these frames.
+
+        Raises:
+            ValueError: If an audio-visual model gets no audio.
         """
         import numpy as np
         x = np.asarray(frames, dtype=np.float32).reshape(len(ids), -1)
+        if self.audio:
+            if audio is None:
+                raise ValueError('the audio-visual landmark model needs the audio embedding')
+            x = np.concatenate([x, np.broadcast_to(audio, (len(ids), len(audio)))], axis=1)
         u = self.units
         h = np.stack([self.states.get(i, (np.zeros(u, np.float32),) * 2)[0] for i in ids])
         c = np.stack([self.states.get(i, (np.zeros(u, np.float32),) * 2)[1] for i in ids])
