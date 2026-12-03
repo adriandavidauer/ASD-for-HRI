@@ -147,3 +147,21 @@ def test_asd_runs_an_av_landmark_model_with_the_frame_audio(monkeypatch):
     assert 'audio' in [row['stage'] for row in timer.summary()]
     with pytest.raises(ValueError):
         asd_module.ClassifyVVAD(architecture='LipShapeAV_ava', causal_mode='window')
+
+
+def test_mismatched_audio_from_the_same_recording_is_shifted():
+    """Same-recording negatives take the video's audio 1 to 10 s away from the crop."""
+    from src.model_training.train_av_shape_ava import AVTrackCrops
+    frames = np.arange(1000)
+    feats = np.repeat(frames[:, None], FRAME_AUDIO_DIMS, axis=1).astype(np.float32)  # = frame
+    track_frames = np.arange(400, 460)
+    x = np.repeat(track_frames[:, None, None], 20, axis=1).repeat(2, axis=2).astype(np.float32)
+    track = (x, feats[track_frames], np.ones(60, np.float32), 0, track_frames)
+    crops = AVTrackCrops([track], batch_size=50, max_len=20, neg_prob=1.0, gain_std=0.0,
+                         videos=[(frames, feats)], same_video=1.0, seed=0)
+    for _ in range(5):
+        (x, a), y = crops.batch()
+        assert np.all(y == 0)
+        shift = a[:, :, 0] - x[:, :, 0, 0]             # audio frame - video frame
+        assert np.all(shift == shift[:, :1])           # one shift per crop, contiguous audio
+        assert np.all((np.abs(shift[:, 0]) >= 25) & (np.abs(shift[:, 0]) <= 250))

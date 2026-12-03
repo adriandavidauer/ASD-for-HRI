@@ -10,18 +10,20 @@ The model (``buildCausalAVFeatureLSTM``) starts from the fine-tuned visual model
 starts exactly at the visual model. Training is as in ``finetune_causal_shape_ava`` (random-length
 crops of the tracks, same held-out videos, early stopping on held-out per-frame AP), plus:
 
-* **mismatched audio:** with probability ``--neg_prob`` a crop gets the audio of a random other
-  track (another time or video) and all its labels become 0. A face only speaks if its lips
+* **mismatched audio:** with probability ``--neg_prob`` a crop gets other audio and all its
+  labels become 0: mostly (``--same_video``) the same recording shifted by 1 to 10 s, so level
+  and room give nothing away, otherwise a random other track. A face only speaks if its lips
   move *with this audio*, which forces the model to learn synchrony, not "speech present".
 * **gain:** a random offset on the log-energy coefficient of every audio row, as from a
-  louder or quieter recording.
+  louder or quieter recording (``--gain_std`` 3 is about +-13 dB; EasyCom is ~18 dB quieter
+  than AVA). The other coefficients don't depend on the level.
 
 Besides the held-out AP with the true audio, the report gives the AP with mismatched audio
 (should drop if the model uses synchrony) and the visual model's AP.
 
 Usage (from the repo root, in the image, GPU optional)::
 
-    python -m src.model_training.train_av_shape_ava /train/ava_train_landmarks_p2 \\
+    python -m src.model_training.train_av_shape_ava /train/ava_train_landmarks_p2 \
         /data/ava_train/videos -f LipShape -o out/ --audio_dir /train/ava_train_audio
 """
 
@@ -108,14 +110,18 @@ def load_av_tracks(files, feature_type, audio_dir):
         audio_dir: Folder of ``cache_audio``.
 
     Returns:
-        list: ``(x, a, y)`` per track: normalised landmarks ``(T, landmarks, 2)``, audio
-        features ``(T, FRAME_AUDIO_DIMS)`` and labels ``(T,)``, all float32, in frame order.
+        tuple: ``(tracks, videos)``. ``tracks``: ``(x, a, y, video, frames)`` per track:
+        normalised landmarks ``(T, landmarks, 2)``, audio features ``(T, FRAME_AUDIO_DIMS)``,
+        labels ``(T,)`` (float32, in frame order), the index of its video in ``videos`` and
+        its video frame indices. ``videos``: ``(frames, features)`` of the whole audio of
+        each video, for mismatched audio from the same recording.
     """
     from asd4hri.models import normalize_shape_frames
-    tracks = []
+    tracks, videos = [], []
     for path in files:
         d = np.load(path)
         audio = np.load(Path(audio_dir) / f'{Path(path).stem}.npz')
+        videos.append((audio['frame'], audio['features']))
         lookup = np.searchsorted(audio['frame'], d['frame'])
         a_all = audio['features'][lookup]
         points = d['landmarks'][:, LIP] if feature_type == 'LipShape' else d['landmarks']
@@ -125,26 +131,56 @@ def load_av_tracks(files, feature_type, audio_dir):
             rows = rows[np.argsort(d['frame'][rows], kind='stable')]
             cuts = np.flatnonzero(np.diff(d['frame'][rows]) > MAX_GAP) + 1
             for part in np.split(rows, cuts):
-                tracks.append((x_all[part], a_all[part], d['label'][part].astype(np.float32)))
-    return tracks
+                tracks.append((x_all[part], a_all[part], d['label'][part].astype(np.float32),
+                               len(videos) - 1, d['frame'][part]))
+    return tracks, videos
 
 
 class AVTrackCrops(TrackCrops):
     """``TrackCrops`` with the audio of each crop, mismatched audio as negatives and gain.
 
+    Mismatched audio comes, with probability ``same_video``, from the same recording, shifted
+    by 1 to 10 s: same level, room and channel, so only the lip-audio synchrony tells it apart.
+    Otherwise it is the audio of a random other track.
+
     Args:
-        tracks: ``(x, a, y)`` per track (``load_av_tracks``).
+        tracks: ``(x, a, y)`` or ``(x, a, y, video, frames)`` per track (``load_av_tracks``).
         batch_size: Crops per batch.
         max_len: Longest crop.
-        neg_prob: Probability that a crop gets the audio of another track (labels 0).
-        gain_std: Standard deviation of the log-energy offset.
+        neg_prob: Probability that a crop gets mismatched audio (labels 0).
+        gain_std: Standard deviation of the log-energy offset (1 is ~4 dB).
+        videos: ``(frames, features)`` per video (``load_av_tracks``), or None.
+        same_video: Share of the mismatched audio taken from the same recording.
         seed: Seed of the generator.
     """
 
-    def __init__(self, tracks, batch_size=64, max_len=256, neg_prob=0.3, gain_std=1.0, seed=0):
+    def __init__(self, tracks, batch_size=64, max_len=256, neg_prob=0.3, gain_std=3.0,
+                 videos=None, same_video=0.75, seed=0):
         """Sort the tracks by length for the per-length sampling."""
-        super().__init__([((x, a), y) for x, a, y in tracks], batch_size, max_len, seed)
+        super().__init__([((t[0], t[1], t[3:]), t[2]) for t in tracks], batch_size, max_len,
+                         seed)
         self.neg_prob, self.gain_std = neg_prob, gain_std
+        self.videos, self.same_video = videos, same_video
+
+    def _shifted_audio(self, meta, start, length):
+        """Audio of the same recording, 1 to 10 s before or after the crop.
+
+        Args:
+            meta: ``(video, frames)`` of the track.
+            start: First frame of the crop in the track.
+            length: Crop length.
+
+        Returns:
+            numpy.ndarray: ``(length, FRAME_AUDIO_DIMS)`` float32.
+        """
+        video, frames = meta
+        vf, vfeat = self.videos[video]
+        shift = int(self.rng.integers(25, 251)) * (1 if self.rng.random() < 0.5 else -1)
+        target = frames[start:start + length] + shift
+        if target[0] < vf[0] or target[-1] > vf[-1]:
+            target = frames[start:start + length] - shift
+        index = np.clip(np.searchsorted(vf, target), 0, len(vf) - 1)
+        return vfeat[index].copy()
 
     def _crop(self, length, exclude=None):
         """A random track index of at least ``length`` frames and a start in it.
@@ -177,11 +213,14 @@ class AVTrackCrops(TrackCrops):
         xb, ab, yb = [], [], []
         for _ in range(self.batch_size):
             i, start = self._crop(length)
-            (x, a), y = self.tracks[i]
+            (x, a, meta), y = self.tracks[i]
             x, a, y = x[start:start + length], a[start:start + length].copy(), y[start:start + length]
             if rng.random() < self.neg_prob:
-                j, other = self._crop(length, exclude=i)
-                a = self.tracks[j][0][1][other:other + length].copy()
+                if self.videos is not None and meta and rng.random() < self.same_video:
+                    a = self._shifted_audio(meta, start, length)
+                else:
+                    j, other = self._crop(length, exclude=i)
+                    a = self.tracks[j][0][1][other:other + length].copy()
                 y = np.zeros_like(y)
             if self.gain_std:
                 a[:, ENERGY] += rng.normal(0, self.gain_std)
@@ -251,7 +290,9 @@ def main():
     p.add_argument('--max_len', type=int, default=256)
     p.add_argument('--lr', type=float, default=3e-4)
     p.add_argument('--neg_prob', type=float, default=0.3)
-    p.add_argument('--gain_std', type=float, default=1.0)
+    p.add_argument('--gain_std', type=float, default=3.0, help='log-energy offset (1 ~ 4 dB)')
+    p.add_argument('--same_video', type=float, default=0.75,
+                   help='share of mismatched audio from the same recording')
     p.add_argument('--audio_embed', type=int, default=16)
     p.add_argument('--workers', type=int, default=8)
     p.add_argument('-s', '--seed', type=int, default=42)
@@ -271,8 +312,8 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     name = f'{args.feature_type}AV_ava'
     train_files, val_files = split_videos(files)
-    train = load_av_tracks(train_files, args.feature_type, args.audio_dir)
-    val = load_av_tracks(val_files, args.feature_type, args.audio_dir)
+    train, train_videos = load_av_tracks(train_files, args.feature_type, args.audio_dir)
+    val, _ = load_av_tracks(val_files, args.feature_type, args.audio_dir)
     num_landmarks = train[0][0].shape[1]
     print(f'{len(train_files)} train videos / {len(train)} tracks / '
           f'{sum(len(t[2]) for t in train)} frames; {len(val_files)} held-out videos / '
@@ -320,7 +361,7 @@ def main():
         keras.callbacks.CSVLogger(str(out_dir / f'{name}_history.csv')),
     ]
     crops = AVTrackCrops(train, args.batch_size, args.max_len, args.neg_prob, args.gain_std,
-                         seed=args.seed)
+                         videos=train_videos, same_video=args.same_video, seed=args.seed)
     model.fit(iter(crops), steps_per_epoch=args.steps, epochs=args.epochs,
               callbacks=callbacks, verbose=2)
 
