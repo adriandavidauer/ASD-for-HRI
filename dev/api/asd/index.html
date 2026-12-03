@@ -514,6 +514,17 @@
       <ul class="md-nav__list">
         
           <li class="md-nav__item">
+  <a href="#asd4hri.asd.ASD--105-132" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        105, #132).
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#asd4hri.asd.ASD.needs_audio" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -760,6 +771,17 @@
   
     <nav class="md-nav" aria-label="ASD">
       <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#asd4hri.asd.ASD--105-132" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        105, #132).
+      
+    </span>
+  </a>
+  
+</li>
         
           <li class="md-nav__item">
   <a href="#asd4hri.asd.ASD.needs_audio" class="md-nav__link">
@@ -1673,8 +1695,10 @@ look-ahead (#45).</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Box of dlib's first pass for the landmark models; 'ava_gt' fits AVA's
-loose GT boxes (<code>GetShapeFeatures</code>, #105).</p>
+                <p>Box of dlib's first pass for the landmark models, a key of
+<code>SHAPE_START_BOXES</code>: 'none', or the adjusted box of the box source, e.g. 'YuNet'
+for the detector's boxes or 'ava' for AVA's GT boxes (<code>adjusted_start_box</code>,</p>
+<h3 id="asd4hri.asd.ASD--105-132">105, #132).</h3>
               </div>
             </td>
             <td>
@@ -1761,9 +1785,7 @@ face's score: 'none', 'webrtc' or 'silero' (<code>asd4hri.vad</code>, #103). Nee
 
                   <details class="mkdocstrings-source">
                     <summary>Source code in <code>src/asd4hri/asd.py</code></summary>
-                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">341</span>
-<span class="normal">342</span>
-<span class="normal">343</span>
+                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">343</span>
 <span class="normal">344</span>
 <span class="normal">345</span>
 <span class="normal">346</span>
@@ -1835,7 +1857,9 @@ face's score: 'none', 'webrtc' or 'silero' (<code>asd4hri.vad</code>, #103). Nee
 <span class="normal">412</span>
 <span class="normal">413</span>
 <span class="normal">414</span>
-<span class="normal">415</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">architecture</span><span class="o">=</span><span class="s1">'CNN2Plus1D_Light'</span><span class="p">,</span> <span class="n">stride</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span> <span class="n">averaging_window_size</span><span class="o">=</span><span class="mi">3</span><span class="p">,</span> <span class="n">decision_threshold</span><span class="o">=</span><span class="mf">0.5</span><span class="p">,</span>
+<span class="normal">415</span>
+<span class="normal">416</span>
+<span class="normal">417</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">architecture</span><span class="o">=</span><span class="s1">'CNN2Plus1D_Light'</span><span class="p">,</span> <span class="n">stride</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span> <span class="n">averaging_window_size</span><span class="o">=</span><span class="mi">3</span><span class="p">,</span> <span class="n">decision_threshold</span><span class="o">=</span><span class="mf">0.5</span><span class="p">,</span>
              <span class="n">weighted</span><span class="o">=</span> <span class="kc">True</span><span class="p">,</span> <span class="n">max_consecutive_empty</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span> <span class="n">annotate_output</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">detector</span><span class="o">=</span><span class="s1">'YuNet'</span><span class="p">,</span> <span class="n">input_size</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">face_tracking_approach</span><span class="o">=</span><span class="s1">'sort'</span><span class="p">,</span>
              <span class="n">profile</span><span class="o">=</span><span class="kc">True</span><span class="p">,</span> <span class="n">causal_mode</span><span class="o">=</span><span class="s1">'streaming'</span><span class="p">,</span> <span class="n">window_size</span><span class="o">=</span><span class="mi">38</span><span class="p">,</span> <span class="n">av_window</span><span class="o">=</span><span class="mi">25</span><span class="p">,</span>
              <span class="n">audio_fallback</span><span class="o">=</span><span class="s1">'noise'</span><span class="p">,</span> <span class="n">shape_passes</span><span class="o">=</span><span class="mi">1</span><span class="p">,</span> <span class="n">shape_start_box</span><span class="o">=</span><span class="s1">'none'</span><span class="p">,</span> <span class="n">audio_gate</span><span class="o">=</span><span class="s1">'none'</span><span class="p">,</span>
@@ -1988,16 +2012,16 @@ audio gate; ignored otherwise.</p>
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>src/asd4hri/asd.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">417</span>
-<span class="normal">418</span>
-<span class="normal">419</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">419</span>
 <span class="normal">420</span>
 <span class="normal">421</span>
 <span class="normal">422</span>
 <span class="normal">423</span>
 <span class="normal">424</span>
 <span class="normal">425</span>
-<span class="normal">426</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">set_audio</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">audio</span><span class="p">,</span> <span class="n">fps</span><span class="p">):</span>
+<span class="normal">426</span>
+<span class="normal">427</span>
+<span class="normal">428</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">set_audio</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">audio</span><span class="p">,</span> <span class="n">fps</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""Give the audio-visual models the audio track (int16, 16 kHz mono) and frame rate.</span>
 
 <span class="sd">    Call once per video before the first frame. Used by the audio-visual models and the</span>
@@ -2132,9 +2156,7 @@ The image has the boxes drawn on it if <code>annotate_output</code> is True.</p>
 
             <details class="mkdocstrings-source">
               <summary>Source code in <code>src/asd4hri/asd.py</code></summary>
-              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">453</span>
-<span class="normal">454</span>
-<span class="normal">455</span>
+              <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">455</span>
 <span class="normal">456</span>
 <span class="normal">457</span>
 <span class="normal">458</span>
@@ -2193,7 +2215,9 @@ The image has the boxes drawn on it if <code>annotate_output</code> is True.</p>
 <span class="normal">511</span>
 <span class="normal">512</span>
 <span class="normal">513</span>
-<span class="normal">514</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">call</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">image</span><span class="p">,</span> <span class="n">boxes2D</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">ids</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">timestamp</span><span class="o">=</span><span class="kc">None</span><span class="p">):</span>
+<span class="normal">514</span>
+<span class="normal">515</span>
+<span class="normal">516</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">call</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">image</span><span class="p">,</span> <span class="n">boxes2D</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">ids</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">timestamp</span><span class="o">=</span><span class="kc">None</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""Detect faces in one frame and classify each of them as speaking or not speaking.</span>
 
 <span class="sd">    Args:</span>
@@ -2321,9 +2345,7 @@ The image has the boxes drawn on it if <code>annotate_output</code> is True.</p>
 
                   <details class="mkdocstrings-source">
                     <summary>Source code in <code>src/asd4hri/asd.py</code></summary>
-                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">518</span>
-<span class="normal">519</span>
-<span class="normal">520</span>
+                    <div class="highlight"><table class="highlighttable"><tr><td class="linenos"><div class="linenodiv"><pre><span></span><span class="normal">520</span>
 <span class="normal">521</span>
 <span class="normal">522</span>
 <span class="normal">523</span>
@@ -2332,7 +2354,9 @@ The image has the boxes drawn on it if <code>annotate_output</code> is True.</p>
 <span class="normal">526</span>
 <span class="normal">527</span>
 <span class="normal">528</span>
-<span class="normal">529</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">architecture</span><span class="o">=</span><span class="s1">'CNN2Plus1D_Light'</span><span class="p">,</span> <span class="n">stride</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span> <span class="n">averaging_window_size</span><span class="o">=</span><span class="mi">3</span><span class="p">,</span>
+<span class="normal">529</span>
+<span class="normal">530</span>
+<span class="normal">531</span></pre></div></td><td class="code"><div><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">architecture</span><span class="o">=</span><span class="s1">'CNN2Plus1D_Light'</span><span class="p">,</span> <span class="n">stride</span><span class="o">=</span><span class="mi">2</span><span class="p">,</span> <span class="n">averaging_window_size</span><span class="o">=</span><span class="mi">3</span><span class="p">,</span>
              <span class="n">average_type</span><span class="o">=</span><span class="s1">'weighted'</span><span class="p">,</span> <span class="n">offsets</span><span class="o">=</span><span class="p">[</span><span class="mi">0</span><span class="p">,</span><span class="mi">0</span><span class="p">],</span> <span class="n">colors</span><span class="o">=</span><span class="p">[[</span><span class="mi">0</span><span class="p">,</span> <span class="mi">255</span><span class="p">,</span> <span class="mi">0</span><span class="p">],</span> <span class="p">[</span><span class="mi">255</span><span class="p">,</span> <span class="mi">0</span><span class="p">,</span> <span class="mi">0</span><span class="p">]],</span> <span class="n">min_frames</span><span class="o">=</span><span class="mi">38</span><span class="p">,</span> <span class="n">patience</span><span class="o">=</span><span class="mi">5</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""Fail on construction because the class is deprecated.</span>
 
