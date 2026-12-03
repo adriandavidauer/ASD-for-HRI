@@ -122,16 +122,17 @@ def settings(row):
     return ', '.join(parts)
 
 
-# shape_start_box values of the adjusted dlib start box: 'ava_gt' (#105) was its first version
-ADJUSTED_START_BOXES = ('adjusted', 'ava_gt')
+# names of dlib's start boxes on the page: 'ava_gt' (#105) and 'adjusted' (#132) stay apart
+# until the benchmark shows which one is better on AVA
+START_BOX_NAMES = {'ava_gt': 'ava_gt start box', 'adjusted': 'adjusted box'}
 
 
 def variant(row):
     """Part of the configuration key besides model and boxes.
 
-    AV models without audio, landmark models with an adjusted start box for dlib
-    (``shape_start_box=adjusted``, #132, or the older ``ava_gt``, #105, both shown as
-    'adjusted box') and models gated by a voice activity detector (``audio_gate``, #103) are
+    AV models without audio, landmark models with a start box for dlib
+    (``shape_start_box=adjusted``, #132, 'adjusted box', or the older ``ava_gt``, #105,
+    'ava_gt start box') and models gated by a voice activity detector (``audio_gate``, #103) are
     configurations of their own.
 
     Args:
@@ -146,8 +147,8 @@ def variant(row):
     if (row.get('audio_gate') or 'none') != 'none':
         mode = row.get('gate_mode') or 'product'
         parts.append(f"VAD gate ({row['audio_gate']}{'' if mode == 'product' else ', ' + mode})")
-    if row.get('shape_start_box') in ADJUSTED_START_BOXES:
-        parts.append('adjusted box')
+    if row.get('shape_start_box') in START_BOX_NAMES:
+        parts.append(START_BOX_NAMES[row['shape_start_box']])
     return ', '.join(parts)
 
 

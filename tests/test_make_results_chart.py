@@ -71,8 +71,8 @@ def test_adjusted_start_box_is_its_own_configuration(tmp_path):
         ('', 0.4), ('adjusted box', 0.5)]
 
 
-def test_old_ava_gt_runs_are_shown_as_adjusted_box(tmp_path):
-    """Runs with the older ava_gt start box (#105) get the same name as 'adjusted' (#132)."""
+def test_ava_gt_and_adjusted_start_boxes_stay_apart(tmp_path):
+    """The older ava_gt start box (#105) and 'adjusted' (#132) are two configurations."""
     write_csv([_summary('LipShapeCausal_ava', shape_start_box='ava_gt', map=0.5)],
               tmp_path / 'a.csv')
     write_csv([_summary('LipShapeCausal_ava', shape_start_box='adjusted', map=0.6)],
@@ -80,7 +80,8 @@ def test_old_ava_gt_runs_are_shown_as_adjusted_box(tmp_path):
     data = build([('v0.1.0', tmp_path / 'a.csv'), ('v0.1.1', tmp_path / 'b.csv')],
                  tmp_path / 'page.html', fragment=True)
     assert {(r['v'], r['variant'], r['map']) for r in data['runs']} == {
-        ('v0.1.0', 'adjusted box', 0.5), ('v0.1.1', 'adjusted box', 0.6)}
+        ('v0.1.0', 'ava_gt start box', 0.5), ('v0.1.1', 'adjusted box', 0.6),
+        ('v0.1.1', 'ava_gt start box', 0.5)}
 
 
 def test_audio_gate_is_its_own_configuration(tmp_path):
@@ -91,7 +92,7 @@ def test_audio_gate_is_its_own_configuration(tmp_path):
               tmp_path / 'a.csv')
     data = build([('0.0.0', tmp_path / 'a.csv')], tmp_path / 'page.html', fragment=True)
     assert sorted(r['variant'] for r in data['runs']) == [
-        '', 'VAD gate (silero)', 'VAD gate (silero), adjusted box']
+        '', 'VAD gate (silero)', 'VAD gate (silero), ava_gt start box']
 
 
 def test_runs_not_rerun_are_carried_from_the_latest_earlier_version(tmp_path):
