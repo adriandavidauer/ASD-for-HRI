@@ -427,6 +427,25 @@ class ASD(Processor):
         if self.vad is not None:
             self.vad.set_audio(audio)
 
+    def extend_audio(self, samples):
+        """Append live audio (int16, 16 kHz mono) for the audio gate, e.g. from a robot (#142).
+
+        Use instead of ``set_audio`` when the audio arrives in chunks; the frame timestamps
+        given to ``call`` count from the first sample. Memory stays bounded.
+
+        Args:
+            samples: The new samples.
+
+        Raises:
+            NotImplementedError: For the audio-visual baselines ('AV:<model>'), which still need
+                the whole track (``set_audio``).
+        """
+        if self.av is not None:
+            raise NotImplementedError('the audio-visual baselines need set_audio with the whole '
+                                      'track; live audio only works with the audio gate')
+        if self.vad is not None:
+            self.vad.extend_audio(samples)
+
     @property
     def needs_audio(self):
         """Whether this pipeline uses the audio track (an AV model or the audio gate).

@@ -86,3 +86,40 @@ def test_asd_gates_the_scores_of_all_faces():
     assert run('webrtc', np.zeros(SAMPLE_RATE, np.int16)) == [0.0, 0.0]
     with pytest.raises(ValueError):
         ASD(architecture='LipShapeCausal', audio_gate='loud')
+
+
+@pytest.mark.parametrize('backend', ['webrtc', 'silero'])
+def test_live_audio_in_chunks_gives_the_offline_probabilities(backend):
+    """``extend_audio`` in uneven chunks equals ``set_audio`` with the whole track (#142).
+
+    The kept audio stays bounded, and frames ask only for audio that has arrived.
+    """
+    speech = load_audio(VIDEO)
+    audio = np.concatenate([np.zeros(SAMPLE_RATE, np.int16), speech, speech, speech])
+    times = np.arange(0.04, len(audio) / SAMPLE_RATE, 0.04)
+    offline = VoiceActivity(backend)
+    offline.set_audio(audio)
+    expected = [offline(t) for t in times]
+    live = VoiceActivity(backend)
+    live.set_audio(None)
+    rng = np.random.default_rng(0)
+    got, arrived, longest = [], 0, 0
+    for t in times:
+        while arrived < min(int(t * SAMPLE_RATE), len(audio)):
+            n = int(rng.integers(100, 3000))
+            live.extend_audio(audio[arrived:arrived + n], keep_s=1.0)
+            arrived += n
+            longest = max(longest, len(live.audio))
+        got.append(live(t))
+    assert got == expected
+    assert longest < 1.5 * SAMPLE_RATE
+
+
+def test_asd_takes_live_audio_only_for_the_gate():
+    """``ASD.extend_audio`` feeds the gate; the AV baselines still need the whole track."""
+    pipeline = ASD(architecture='LipShapeCausal_ava', audio_gate='webrtc')
+    pipeline.extend_audio(np.zeros(800, np.int16))
+    assert len(pipeline.vad.audio) == 800
+    pipeline.av = object()
+    with pytest.raises(NotImplementedError):
+        pipeline.extend_audio(np.zeros(800, np.int16))
