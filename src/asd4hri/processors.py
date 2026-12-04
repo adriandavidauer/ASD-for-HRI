@@ -38,6 +38,7 @@ import numpy as np
 from tqdm import tqdm
 
 # local imports
+from .paths import models_dir
 from .retinaface_onnx import cfg_re50 as cfg
 from .retinaface_onnx import PriorBox, decode, py_cpu_nms
 
@@ -62,7 +63,7 @@ MODEL_SHA256 = {
 
 
 def download_model(filename):
-    """Download one file of the ``models`` release to ``src/models`` unless it is there already.
+    """Download one file of the ``models`` release to ``paths.models_dir()`` unless it is there.
 
     Args:
         filename: Name of the release asset, a key of ``MODEL_SHA256``.
@@ -72,7 +73,7 @@ def download_model(filename):
     """
     return get_file(filename, URL + filename, file_hash=MODEL_SHA256[filename],
                     hash_algorithm='sha256',
-                    cache_subdir=str(Path(__file__).absolute().parent.parent / 'models'))
+                    cache_subdir=str(models_dir()))
 
 FaceTracking_Options = ['sort', 'face_recognition']
 class DownloadProgressBar(tqdm):
@@ -105,7 +106,7 @@ def download_url(url, output_path):
 def SHAPE_PREDICTOR_68_FACE_LANDMARKS():
     """Return the path to dlib's 68 face landmark shape predictor, downloading it if necessary.
 
-    The compressed model is downloaded from the dlib-models repository to ``src/models``,
+    The compressed model is downloaded from the dlib-models repository to ``paths.models_dir()``,
     decompressed, and the archive is removed.
 
     Returns:
@@ -115,8 +116,7 @@ def SHAPE_PREDICTOR_68_FACE_LANDMARKS():
         FileNotFoundError: If the file is missing after decompression, e.g. because it was
             deleted externally.
     """
-    predictor_path = Path(__file__).absolute().parent.parent / "models" / \
-        'shape_predictor_68_face_landmarks.dat'
+    predictor_path = models_dir() / 'shape_predictor_68_face_landmarks.dat'
     compressed_file = Path(predictor_path.parent /
                            (predictor_path.name + '.bz2'))
     if not predictor_path.exists():
@@ -716,12 +716,11 @@ class FaceDetectorYN(Processor):
         targetId: OpenCV DNN target device id.
         name: Name of the processor.
     """
-    def __init__(self, input_size=[320, 320], class_name='Face', color=[0, 255, 0], draw=False, model_path=str(Path(__file__).absolute().parent.parent / "models" / 'face_detection_yunet_2026may.onnx'), conf_threshold=0.6, nms_threshold=0.3, topK=500, backendId=0, targetId=0, name='FaceDetectorYN'):
+    def __init__(self, input_size=[320, 320], class_name='Face', color=[0, 255, 0], draw=False, model_path=None, conf_threshold=0.6, nms_threshold=0.3, topK=500, backendId=0, targetId=0, name='FaceDetectorYN'):
         """Create the YuNet detector, downloading the default model if needed."""
         super(FaceDetectorYN, self).__init__(name=name)
-        if model_path == str(Path(__file__).absolute().parent.parent / "models" / 'face_detection_yunet_2026may.onnx'):
-            filename = 'face_detection_yunet_2026may.onnx'
-            download_model(filename)
+        if model_path is None:
+            model_path = download_model('face_detection_yunet_2026may.onnx')
         self.detector = cv2.FaceDetectorYN.create(model=model_path,
             config="",
             input_size=input_size,
@@ -784,12 +783,11 @@ class FaceDetectorRetinaFace(Processor):
         targetId: Unused.
         name: Name of the processor.
     """
-    def __init__(self, class_name='Face', color=[0, 255, 0], draw=False, model_path=str(Path(__file__).absolute().parent.parent / "models" / 'retinaface_resnet50.onnx'), conf_threshold=0.6, nms_threshold=0.3, pre_nms_top_k=1000, topK=500, backendId=0, targetId=0, name='FaceDetectorRetinaFace'):
+    def __init__(self, class_name='Face', color=[0, 255, 0], draw=False, model_path=None, conf_threshold=0.6, nms_threshold=0.3, pre_nms_top_k=1000, topK=500, backendId=0, targetId=0, name='FaceDetectorRetinaFace'):
         """Create the ONNX Runtime session, downloading the default model if needed."""
         super(FaceDetectorRetinaFace, self).__init__(name=name)
-        if model_path == str(Path(__file__).absolute().parent.parent / "models" / 'retinaface_resnet50.onnx'):
-            filename = 'retinaface_resnet50.onnx'
-            download_model(filename)
+        if model_path is None:
+            model_path = download_model('retinaface_resnet50.onnx')
         self.draw = draw
         self.color = color
         self.class_name = class_name

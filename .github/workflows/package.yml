@@ -1,0 +1,66 @@
+name: Package
+
+# Builds the sdist and wheel of asd4hri on every push and checks them (#141). On a v* tag the
+# files can also go to PyPI with trusted publishing; that job only runs once the repository
+# variable PYPI_PUBLISH is 'true' (after the PyPI project and its trusted publisher exist).
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # setuptools-scm needs the tags for the version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Build
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+      - name: Check metadata
+        run: python -m twine check --strict dist/*
+      - name: Check the wheel's contents and the version
+        run: |
+          python -m venv /tmp/wheel-env
+          /tmp/wheel-env/bin/pip install --no-deps dist/*.whl
+          cd /tmp
+          /tmp/wheel-env/bin/python - <<'EOF'
+          import importlib.metadata as md
+          import os
+          from pathlib import Path
+          from asd4hri import paths
+          version = md.version('asd4hri')
+          print('version', version)
+          assert version != '0.0.0', 'no version from the git tags'
+          files = [str(f) for f in md.files('asd4hri')]
+          assert not any(f.startswith(('models/', 'experiments/', 'model_training/')) for f in files), files
+          assert paths.source_models_dir() is None, 'an installed package must not use src/models'
+          os.environ['XDG_CACHE_HOME'] = '/tmp/cache'
+          assert paths.models_dir() == Path('/tmp/cache/asd4hri/models')
+          EOF
+          test -x /tmp/wheel-env/bin/asd4hri-download
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') && vars.PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write  # trusted publishing, no API token
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

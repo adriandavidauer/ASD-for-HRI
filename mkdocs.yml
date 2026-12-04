@@ -15,6 +15,8 @@ nav:
       - asd4hri.processors: api/processors.md
       - asd4hri.retinaface_onnx: api/retinaface_onnx.md
       - asd4hri.models: api/models.md
+      - asd4hri.paths: api/paths.md
+      - asd4hri.download: api/download.md
 
 theme:
   name: material

@@ -10,7 +10,7 @@ TalkNet, LR-ASD, Light-ASD, LRX-ASD and FabuLight share one input format:
 The networks come from the ``pyasd`` package (LRX-ASD repository, pinned in the ``av`` extra:
 ``pip install asd4hri[av]``); FabuLight-ASD is pyasd's Light-ASD with FabuLight's WASD
 weights. The weights are downloaded on first use into
-``$ASD4HRI_WEIGHTS`` (default ``src/models``) and checked against their SHA-256.
+``$ASD4HRI_WEIGHTS`` (default ``asd4hri.paths.models_dir()``) and checked against their SHA-256.
 ``AVClassifier`` buffers the crops of every face and predicts the newest frame from the last
 ``window`` frames plus the audio of the same span (no look-ahead beyond the current frame).
 """
@@ -28,7 +28,6 @@ from paz.abstract import Processor
 
 from .timing import NULL_TIMER
 
-_SRC = Path(__file__).resolve().parent.parent
 _PYASD_RELEASE = 'https://github.com/SebastianJanampa/LRX-ASD/releases/download/models_weight/'
 _FABULIGHT = ('https://raw.githubusercontent.com/knowledgetechnologyuhh/FabuLight-ASD/'
               '265c5ce95b55830a2622ce35ae6556dd50289fc0/exps/exp_0.001_0.95_60_2000_Adam_epochStep_'
@@ -160,12 +159,15 @@ def face_crop(image, box):
 # ── models ───────────────────────────────────────────────────────────────────
 
 def weights_dir():
-    """Folder for the downloaded AV weights: ``$ASD4HRI_WEIGHTS`` or ``src/models``.
+    """Folder for the downloaded AV weights: ``$ASD4HRI_WEIGHTS`` or ``paths.models_dir()``.
 
     Returns:
         pathlib.Path: The folder.
     """
-    return Path(os.environ.get('ASD4HRI_WEIGHTS', _SRC / 'models'))
+    from .paths import models_dir
+    if os.environ.get('ASD4HRI_WEIGHTS'):
+        return Path(os.environ['ASD4HRI_WEIGHTS'])
+    return models_dir()
 
 
 def _sha256(path):
