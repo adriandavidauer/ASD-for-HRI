@@ -64,16 +64,17 @@ def load_video_tracks(npz, feature_type, audio_npz=None, normalization='max'):
     return tracks
 
 
-def predict_tracks(model, tracks, batch_frames=200_000):
+def predict_tracks(model, tracks, batch_frames=200_000, channels=False):
     """Causal per-frame scores of whole tracks, in the order of ``tracks``.
 
     Args:
         model: Visual (one input) or audio-visual (two inputs) causal Keras model.
         tracks: From ``load_video_tracks``.
         batch_frames: Upper bound of padded frames per model call.
+        channels: Keep all output channels (``(T, C)`` per track) instead of the score.
 
     Returns:
-        list: One ``(T,)`` score array per track.
+        list: One ``(T,)`` score array per track (``(T, C)`` with ``channels``).
     """
     audio = len(model.inputs) == 2
     order = np.argsort([len(t[2]) for t in tracks])
@@ -92,7 +93,8 @@ def predict_tracks(model, tracks, batch_frames=200_000):
             x[k, :len(tracks[j][2])] = tracks[j][0]
             if audio:
                 a[k, :len(tracks[j][2])] = tracks[j][1]
-        pred = model.predict([x, a] if audio else x, batch_size=len(group), verbose=0)[..., 0]
+        pred = model.predict([x, a] if audio else x, batch_size=len(group), verbose=0)
+        pred = pred if channels else pred[..., 0]
         for k, j in enumerate(group):
             out[j] = pred[k, :len(tracks[j][2])]
         i += n

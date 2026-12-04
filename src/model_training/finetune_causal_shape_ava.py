@@ -166,7 +166,11 @@ def predict_tracks(model, tracks, batch_frames=200_000):
 
 
 def main():
-    """Fine-tune, keep the best model by held-out per-frame AP, write a JSON report."""
+    """Fine-tune, keep the best model by held-out per-frame AP, write a JSON report.
+
+    Raises:
+        SystemExit: For an invalid combination of options.
+    """
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('landmark_dir', help='folder with the .npz files of extract_ava_landmarks')
     p.add_argument('-f', '--feature_type', choices=['LipShape', 'FaceShape'], default='LipShape')

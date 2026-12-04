@@ -277,7 +277,11 @@ def predict_av_tracks(model, tracks, batch_frames=200_000, mismatch_seed=None):
 
 
 def main():
-    """Train, keep the best model by held-out per-frame AP, write a JSON report."""
+    """Train, keep the best model by held-out per-frame AP, write a JSON report.
+
+    Raises:
+        SystemExit: For --lstm_dims other than 32 without --from_scratch.
+    """
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('landmark_dir', help='folder with the .npz files of extract_ava_landmarks')
     p.add_argument('video_dir', help='AVA train videos (for the audio)')
@@ -312,12 +316,18 @@ def main():
     p.add_argument('--dev', action='append', default=[], metavar='NAME=LANDMARKS:AUDIO',
                    help='also report the per-frame AP of the best model on these landmark and '
                         'cached-audio folders (not used for model selection); repeatable')
+    p.add_argument('--folds', type=int, default=0,
+                   help='with --exclude_fold: split the videos into this many folds')
+    p.add_argument('--exclude_fold', type=int, default=None,
+                   help='leave this fold out (out-of-fold states for train_scene_head)')
     p.add_argument('--workers', type=int, default=8)
     p.add_argument('-s', '--seed', type=int, default=42)
     args = p.parse_args()
 
     files = sorted(f for f in Path(args.landmark_dir).glob('*.npz') if '.part' not in f.name)
     cache_audio(files, args.video_dir, args.audio_dir, args.workers)
+    if args.exclude_fold is not None:
+        files = [f for i, f in enumerate(files) if i % args.folds != args.exclude_fold]
 
     import keras
     from sklearn.metrics import average_precision_score
