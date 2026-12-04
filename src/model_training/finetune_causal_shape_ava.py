@@ -23,18 +23,19 @@ from pathlib import Path
 
 import numpy as np
 
-from asd4hri.models import normalize_shape_frames
+from asd4hri.models import NORMALIZATIONS, shape_features
 
 LIP = slice(48, 68)
 MAX_GAP = 5          # a gap of more frames ends a track (the pipeline's max_consecutive_empty)
 
 
-def load_tracks(files, feature_type):
+def load_tracks(files, feature_type, normalization='max'):
     """Split the extracted rows of some videos into per-entity tracks.
 
     Args:
         files: ``.npz`` files of ``extract_ava_landmarks``.
         feature_type: 'LipShape' (points 48-67) or 'FaceShape' (all 68).
+        normalization: See ``asd4hri.models.shape_features``.
 
     Returns:
         list: ``(x, y)`` per track: normalised landmarks ``(T, landmarks, 2)`` float32 and
@@ -43,8 +44,7 @@ def load_tracks(files, feature_type):
     tracks = []
     for path in files:
         d = np.load(path)
-        points = d['landmarks'][:, LIP] if feature_type == 'LipShape' else d['landmarks']
-        x_all = normalize_shape_frames(points)
+        x_all = shape_features(d['landmarks'], feature_type, normalization)
         for entity in np.unique(d['entity']):
             rows = np.flatnonzero(d['entity'] == entity)
             rows = rows[np.argsort(d['frame'][rows], kind='stable')]
@@ -177,6 +177,8 @@ def main():
     p.add_argument('--max_len', type=int, default=256)
     p.add_argument('--lr', type=float, default=3e-4)
     p.add_argument('--from_scratch', action='store_true')
+    p.add_argument('--normalization', choices=NORMALIZATIONS, default='max',
+                   help="landmark normalisation; other than 'max' needs --from_scratch")
     p.add_argument('-s', '--seed', type=int, default=42)
     args = p.parse_args()
 
@@ -193,15 +195,17 @@ def main():
     files = sorted(Path(args.landmark_dir).glob('*.npz'))
     files = [f for f in files if '.part' not in f.name]
     train_files, val_files = split_videos(files)
-    train = load_tracks(train_files, args.feature_type)
-    val = load_tracks(val_files, args.feature_type)
+    if args.normalization != 'max' and not args.from_scratch:
+        raise SystemExit("the VVAD-LRS3 weights expect --normalization max; use --from_scratch")
+    train = load_tracks(train_files, args.feature_type, args.normalization)
+    val = load_tracks(val_files, args.feature_type, args.normalization)
     num_landmarks = train[0][0].shape[1]
     print(f'{len(train_files)} train videos / {len(train)} tracks / '
           f'{sum(len(y) for _, y in train)} frames; {len(val_files)} held-out videos / '
           f'{len(val)} tracks', flush=True)
 
     if args.from_scratch:
-        model = buildCausalFeatureLSTM(num_landmarks)
+        model = buildCausalFeatureLSTM(num_landmarks, point_dims=train[0][0].shape[-1])
     else:
         model, _ = load_vvad_classifier(name)
     model.compile(loss='binary_crossentropy', optimizer=keras.optimizers.Adam(args.lr),

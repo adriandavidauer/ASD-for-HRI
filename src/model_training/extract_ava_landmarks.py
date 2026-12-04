@@ -17,6 +17,12 @@ Usage (from the repo root, in the image)::
 
     python -m src.model_training.extract_ava_landmarks /Data/data/ava_train out/ --workers 8
 
+With ``--method mesh`` the landmarks come from MediaPipe's face mesh network instead
+(``asd4hri.mesh.FaceMeshLandmarks``, #139): only the 20 lip points (in dlib's order 48-67), as
+float32 image coordinates, plus ``presence`` (the network's face presence probability) and
+``method = 'mesh'``. The mesh is run on the GT box as given (not squared or clipped; the margin
+and the ROI passes take care of the framing).
+
 The default of 2 dlib passes is what the released ``*_ava`` weights were trained on. In the
 pipeline they run with the default of one pass: only on AVA's loose GT boxes does a second pass
 (or ``--shape_start_box ava_gt``) help, see #105.
@@ -95,7 +101,39 @@ class FaceLandmarks:
         return points, sizes, keep
 
 
-def extract_video(video_path, csv_path, out_path, passes=1):
+class MeshLips:
+    """The 20 mesh lip points of every GT box of one frame (``--method mesh``)."""
+
+    def __init__(self):
+        """Load the mesh network (one thread, the videos run in parallel)."""
+        from asd4hri.mesh import FaceMeshLandmarks
+        self.mesh = FaceMeshLandmarks(num_threads=1)
+
+    def __call__(self, image, boxes):
+        """Lip points of every box of one RGB frame.
+
+        Args:
+            image: RGB frame.
+            boxes: ``paz`` Box2D list in pixels.
+
+        Returns:
+            tuple: ``(lips, sizes, keep, presence)``, as ``FaceLandmarks`` plus the presence.
+        """
+        from asd4hri.mesh import MESH_LIPS
+        lips, sizes, keep, presence = [], [], [], []
+        for i, box in enumerate(boxes):
+            x0, y0, x1, y1 = box.coordinates
+            if x1 - x0 < 2 or y1 - y0 < 2:
+                continue
+            points, prob = self.mesh(image, (x0, y0, x1, y1))
+            lips.append(points[MESH_LIPS])
+            sizes.append(max(x1 - x0, y1 - y0))
+            keep.append(i)
+            presence.append(prob)
+        return lips, sizes, keep, presence
+
+
+def extract_video(video_path, csv_path, out_path, passes=1, method='dlib'):
     """Extract the landmarks of all GT faces of one video and write them to ``out_path``.
 
     Args:
@@ -103,6 +141,7 @@ def extract_video(video_path, csv_path, out_path, passes=1):
         csv_path: Its annotation CSV.
         out_path: The ``.npz`` to write.
         passes: dlib passes per face (``GetShapeFeatures``).
+        method: 'dlib' (68 points, int16) or 'mesh' (20 lip points, float32, see module doc).
 
     Returns:
         int: Number of extracted faces.
@@ -122,8 +161,10 @@ def extract_video(video_path, csv_path, out_path, passes=1):
     first, last = index.timestamps[0], index.timestamps[-1]
     cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(first * fps) - 2))
     frame_idx = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
-    face = FaceLandmarks(passes)
-    rows = {k: [] for k in ('entity', 'timestamp', 'frame', 'landmarks', 'label', 'size')}
+    mesh = method == 'mesh'
+    face = MeshLips() if mesh else FaceLandmarks(passes)
+    rows = {k: [] for k in ('entity', 'timestamp', 'frame', 'landmarks', 'label', 'size',
+                            'presence')}
     try:
         while frame_idx / fps <= last + 0.5 / fps:
             ok, frame = cap.read()
@@ -134,25 +175,33 @@ def extract_video(video_path, csv_path, out_path, passes=1):
                 height, width = frame.shape[:2]
                 boxes, ids = index.boxes2D(gt_frame, width, height)
                 image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                points, sizes, keep = face(image, boxes)
-                for p, s, i in zip(points, sizes, keep):
+                if mesh:
+                    points, sizes, keep, presence = face(image, boxes)
+                else:
+                    points, sizes, keep = face(image, boxes)
+                    presence = [1.0] * len(keep)
+                for p, s, i, prob in zip(points, sizes, keep, presence):
                     rows['entity'].append(ids[i])
                     rows['timestamp'].append(gt_ts)
                     rows['frame'].append(frame_idx)
-                    rows['landmarks'].append(np.asarray(p, dtype=np.int16))
+                    rows['landmarks'].append(np.asarray(p, dtype=np.float32 if mesh
+                                                        else np.int16))
+                    rows['presence'].append(prob)
                     rows['label'].append(labels[(gt_ts, ids[i])])
                     rows['size'].append(s)
             frame_idx += 1
     finally:
         cap.release()
     n = len(rows['entity'])
+    shape = (0, 20, 2) if mesh else (0, 68, 2)
+    extra = {'presence': np.array(rows['presence'], np.float32), 'method': 'mesh'} if mesh else {}
     np.savez_compressed(
         out_path, entity=np.array(rows['entity'], dtype=str),
         timestamp=np.array(rows['timestamp'], dtype=np.float64),
         frame=np.array(rows['frame'], dtype=np.int32),
-        landmarks=np.stack(rows['landmarks']) if n else np.zeros((0, 68, 2), np.int16),
+        landmarks=np.stack(rows['landmarks']) if n else np.zeros(shape, np.float32),
         label=np.array(rows['label'], dtype=np.uint8),
-        size=np.array(rows['size'], dtype=np.int16), fps=np.float64(fps))
+        size=np.array(rows['size'], dtype=np.int16), fps=np.float64(fps), **extra)
     return n
 
 
@@ -160,17 +209,17 @@ def _job(args):
     """Worker: extract one video unless its output exists.
 
     Args:
-        args: ``(video_path, csv_path, out_path, passes)``.
+        args: ``(video_path, csv_path, out_path, passes, method)``.
 
     Returns:
         tuple: ``(video name, faces or error message)``.
     """
-    video_path, csv_path, out_path, passes = args
+    video_path, csv_path, out_path, passes, method = args
     if out_path.exists():
         return video_path.name, 'exists'
     tmp = out_path.with_name(out_path.stem + '.part.npz')
     try:
-        n = extract_video(video_path, csv_path, tmp, passes)
+        n = extract_video(video_path, csv_path, tmp, passes, method)
     except Exception as exc:          # one broken video must not stop the others
         return video_path.name, f'FAILED {exc}'
     tmp.rename(out_path)
@@ -205,10 +254,12 @@ def main():
     p.add_argument('--workers', type=int, default=8)
     p.add_argument('--passes', type=int, default=2,
                    help='dlib passes per face (2: refit on the landmark box, see #92)')
+    p.add_argument('--method', choices=['dlib', 'mesh'], default='dlib',
+                   help="'mesh': MediaPipe face mesh lip points (#139)")
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     Path(args.out_dir).mkdir(parents=True, exist_ok=True)
-    todo = [job + (args.passes,) for job in jobs(args.ava_dir, args.out_dir)]
+    todo = [job + (args.passes, args.method) for job in jobs(args.ava_dir, args.out_dir)]
     LOGGER.info('%d videos', len(todo))
     with multiprocessing.get_context('spawn').Pool(args.workers) as pool:
         for i, (name, result) in enumerate(pool.imap_unordered(_job, todo), 1):

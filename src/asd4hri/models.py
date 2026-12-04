@@ -74,7 +74,7 @@ def buildFeatureLSTM(input_shape, num_lstm_layers=1, lstm_dims=32, num_dense_lay
         # model.build(input_shape)
         return model, modelName    
 
-def buildCausalFeatureLSTM(num_landmarks, lstm_dims=32, dense_dims=512, **kwargs):
+def buildCausalFeatureLSTM(num_landmarks, lstm_dims=32, dense_dims=512, point_dims=2, **kwargs):
     """Build the causal (per-frame) landmark LSTM for variable-length input (#45).
 
     Same layers and size as ``buildFeatureLSTM`` with one LSTM and one dense layer, but the LSTM
@@ -84,6 +84,8 @@ def buildCausalFeatureLSTM(num_landmarks, lstm_dims=32, dense_dims=512, **kwargs
 
     Args:
         num_landmarks: Number of landmarks per frame (20 for lips, 68 for the whole face).
+        point_dims: Values per landmark (2 for coordinates, 1 for ``shape_features``'s
+            'distance').
         lstm_dims: Number of LSTM units.
         dense_dims: Number of units of the ReLU dense layer.
         **kwargs: Ignored.
@@ -95,8 +97,8 @@ def buildCausalFeatureLSTM(num_landmarks, lstm_dims=32, dense_dims=512, **kwargs
     import keras
     from keras import layers
 
-    inputs = keras.Input(shape=(None, num_landmarks, 2))
-    x = layers.Reshape((-1, num_landmarks * 2))(inputs)
+    inputs = keras.Input(shape=(None, num_landmarks, point_dims))
+    x = layers.Reshape((-1, num_landmarks * point_dims))(inputs)
     x = layers.LSTM(lstm_dims, return_sequences=True, name='lstm')(x)
     x = layers.BatchNormalization(name='bn')(x)
     x = layers.Dense(dense_dims, activation='relu', name='dense')(x)
@@ -195,7 +197,7 @@ FUSIONS = ('concat', 'xattn', 'xattn+concat')
 
 def buildCausalAVFeatureLSTM(num_landmarks, audio_dims=52, audio_embed=16, lstm_dims=32,
                              dense_dims=512, audio_mean=None, audio_var=None, fusion='concat',
-                             attn_units=32, heads=4, span=10):
+                             attn_units=32, heads=4, span=10, point_dims=2):
     """Build the causal audio-visual landmark LSTM (#139).
 
     ``buildCausalFeatureLSTM`` with a second input: the audio features of each frame
@@ -212,6 +214,8 @@ def buildCausalAVFeatureLSTM(num_landmarks, audio_dims=52, audio_embed=16, lstm_
 
     Args:
         num_landmarks: Number of landmarks per frame (20 for lips, 68 for the whole face).
+        point_dims: Values per landmark (2 for coordinates, 1 for ``shape_features``'s
+            'distance').
         audio_dims: Audio features per frame.
         audio_embed: Units of the audio embedding.
         lstm_dims: Number of LSTM units.
@@ -239,9 +243,9 @@ def buildCausalAVFeatureLSTM(num_landmarks, audio_dims=52, audio_embed=16, lstm_
         raise ValueError(f'fusion must be one of {FUSIONS}, not {fusion!r}')
     mean = np.zeros(audio_dims, np.float32) if audio_mean is None else audio_mean
     var = np.ones(audio_dims, np.float32) if audio_var is None else audio_var
-    landmarks = keras.Input(shape=(None, num_landmarks, 2), name='landmarks')
+    landmarks = keras.Input(shape=(None, num_landmarks, point_dims), name='landmarks')
     audio = keras.Input(shape=(None, audio_dims), name='audio')
-    x = layers.Reshape((-1, num_landmarks * 2))(landmarks)
+    x = layers.Reshape((-1, num_landmarks * point_dims))(landmarks)
     a = layers.Normalization(mean=mean, variance=var, name='audio_norm')(audio)
     parts = [x]
     if 'xattn' in fusion:
@@ -303,6 +307,56 @@ def normalize_shape_frames(landmarks):
     x = x - x.mean(axis=-2, keepdims=True)
     scale = np.abs(x).max(axis=(-2, -1), keepdims=True)
     return x / np.maximum(scale, 1e-6)
+
+
+NORMALIZATIONS = ('max', 'roll', 'distance')
+
+
+def shape_features(landmarks, feature_type='LipShape', normalization='max'):
+    """Per-frame (causal) model input from landmarks (#45, #139).
+
+    Args:
+        landmarks: ``(..., 68, 2)`` dlib points or ``(..., 20, 2)`` lip points in dlib's order
+            48-67 (e.g. the face mesh lips of ``asd4hri.mesh``).
+        feature_type: 'LipShape' (the 20 lip points) or 'FaceShape' (all 68).
+        normalization: One of ``NORMALIZATIONS``:
+
+            * 'max': ``normalize_shape_frames`` (centred on the mean point, divided by the
+              largest absolute coordinate).
+            * 'roll': relative to the mouth centre (mean of the lip points), rotated so that the
+              mouth corners (points 48 and 54) lie on a horizontal line, divided by the mouth
+              width. Invariant to position, scale and head roll.
+            * 'distance': Euclidean distance of every point to the mouth centre divided by the
+              mouth width, one value per point.
+
+    Returns:
+        numpy.ndarray: Float32 ``(..., points, 2)``, or ``(..., points, 1)`` for 'distance'.
+
+    Raises:
+        ValueError: For an unknown normalization or FaceShape without 68 points.
+    """
+    x = np.asarray(landmarks, dtype=np.float32)
+    n = x.shape[-2]
+    if feature_type == 'FaceShape' and n != 68:
+        raise ValueError(f'FaceShape needs 68 landmarks, not {n}')
+    if feature_type == 'LipShape' and n == 68:
+        x = x[..., 48:68, :]
+    if normalization == 'max':
+        return normalize_shape_frames(x)
+    lips = x[..., 48:68, :] if x.shape[-2] == 68 else x
+    centre = lips.mean(axis=-2, keepdims=True)
+    corners = lips[..., 6, :] - lips[..., 0, :]                       # points 54 - 48
+    width = np.maximum(np.linalg.norm(corners, axis=-1), 1e-6)[..., None, None]
+    rel = (x - centre) / width
+    if normalization == 'distance':
+        return np.linalg.norm(rel, axis=-1, keepdims=True).astype(np.float32)
+    if normalization == 'roll':
+        angle = np.arctan2(corners[..., 1], corners[..., 0])[..., None]
+        cos, sin = np.cos(angle), np.sin(angle)
+        xr = rel[..., 0] * cos + rel[..., 1] * sin
+        yr = -rel[..., 0] * sin + rel[..., 1] * cos
+        return np.stack([xr, yr], axis=-1).astype(np.float32)
+    raise ValueError(f'normalization must be one of {NORMALIZATIONS}, not {normalization!r}')
 
 
 class StreamingFeatureLSTM:

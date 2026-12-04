@@ -30,25 +30,25 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .finetune_causal_shape_ava import LIP, MAX_GAP
+from .finetune_causal_shape_ava import MAX_GAP
 
 
-def load_video_tracks(npz, feature_type, audio_npz=None):
+def load_video_tracks(npz, feature_type, audio_npz=None, normalization='max'):
     """Split one video's landmark rows into causal face tracks.
 
     Args:
         npz: Landmark ``.npz`` of ``extract_ava_landmarks``.
         feature_type: 'LipShape' or 'FaceShape'.
         audio_npz: Cached audio features of the video, or None for visual models.
+        normalization: See ``asd4hri.models.shape_features``.
 
     Returns:
         list: ``(x, a, keys)`` per track: normalised landmarks ``(T, landmarks, 2)``, audio
         features ``(T, dims)`` or None, and the ``(timestamp, entity)`` of each row.
     """
-    from asd4hri.models import normalize_shape_frames
+    from asd4hri.models import shape_features
     d = np.load(npz)
-    points = d['landmarks'][:, LIP] if feature_type == 'LipShape' else d['landmarks']
-    x_all = normalize_shape_frames(points)
+    x_all = shape_features(d['landmarks'], feature_type, normalization)
     a_all = None
     if audio_npz is not None:
         audio = np.load(audio_npz)
@@ -142,7 +142,7 @@ def vad_speech(video_path, timestamps, cache):
     return speech
 
 
-def score_model(model, feature_type, files, audio_dir, gt, speech=None):
+def score_model(model, feature_type, files, audio_dir, gt, speech=None, normalization='max'):
     """Official mAP of one model on the given videos.
 
     Args:
@@ -152,6 +152,7 @@ def score_model(model, feature_type, files, audio_dir, gt, speech=None):
         audio_dir: Cached audio features (needed for audio-visual models).
         gt: From ``read_ground_truth``.
         speech: Per GT row speech probability (``vad_speech``), or None.
+        normalization: See ``asd4hri.models.shape_features``.
 
     Returns:
         dict: ``map`` (official), ``coverage`` (GT rows with a score), ``per_frame_ap`` and,
@@ -164,7 +165,8 @@ def score_model(model, feature_type, files, audio_dir, gt, speech=None):
     scores = {}
     for f in files:
         tracks = load_video_tracks(f, feature_type,
-                                   Path(audio_dir) / f'{f.stem}.npz' if audio else None)
+                                   Path(audio_dir) / f'{f.stem}.npz' if audio else None,
+                                   normalization)
         for track, s in zip(tracks, predict_tracks(model, tracks)):
             for key, value in zip(track[2], s):
                 scores[(f.stem,) + key] = float(value)       # the last frame of a GT row wins
@@ -189,6 +191,8 @@ def main():
     p.add_argument('-m', '--models', nargs='+', required=True,
                    help='architecture names (e.g. LipShapeCausal_ava) or .keras paths')
     p.add_argument('-o', '--out', help='JSON file for the results')
+    p.add_argument('--normalization', default='max',
+                   help='landmark normalisation of all models (asd4hri.models.shape_features)')
     p.add_argument('--vad_dir', help='also score with the Silero audio gate; VAD cache folder')
     p.add_argument('--workers', type=int, default=8)
     args = p.parse_args()
@@ -219,7 +223,8 @@ def main():
         else:
             model, _ = load_vvad_classifier(name)
         feature_type = 'LipShape' if model.inputs[0].shape[-2] == 20 else 'FaceShape'
-        results[name] = score_model(model, feature_type, files, args.audio_dir, gt, speech)
+        results[name] = score_model(model, feature_type, files, args.audio_dir, gt, speech,
+                                    args.normalization)
         print(json.dumps({Path(name).stem: results[name]}), flush=True)
     if args.out:
         Path(args.out).write_text(json.dumps(results, indent=2))

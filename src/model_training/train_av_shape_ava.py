@@ -36,7 +36,7 @@ import numpy as np
 
 from asd4hri.av import FRAME_AUDIO_CEPS, FRAME_AUDIO_DIMS, frame_audio_features, load_audio
 
-from .finetune_causal_shape_ava import LIP, MAX_GAP, TrackCrops, split_videos
+from .finetune_causal_shape_ava import MAX_GAP, TrackCrops, split_videos
 
 ENERGY = np.arange(0, FRAME_AUDIO_DIMS, FRAME_AUDIO_CEPS)    # log-energy column of each row
 
@@ -101,13 +101,14 @@ def cache_audio(files, video_dir, audio_dir, workers=8):
             print(f'audio {n}/{len(jobs)} {vid}', flush=True)
 
 
-def load_av_tracks(files, feature_type, audio_dir):
+def load_av_tracks(files, feature_type, audio_dir, normalization='max'):
     """Split the rows of some videos into per-entity tracks with their audio.
 
     Args:
         files: Landmark ``.npz`` files.
         feature_type: 'LipShape' (points 48-67) or 'FaceShape' (all 68).
         audio_dir: Folder of ``cache_audio``.
+        normalization: See ``asd4hri.models.shape_features``.
 
     Returns:
         tuple: ``(tracks, videos)``. ``tracks``: ``(x, a, y, video, frames)`` per track:
@@ -116,7 +117,7 @@ def load_av_tracks(files, feature_type, audio_dir):
         its video frame indices. ``videos``: ``(frames, features)`` of the whole audio of
         each video, for mismatched audio from the same recording.
     """
-    from asd4hri.models import normalize_shape_frames
+    from asd4hri.models import shape_features
     tracks, videos = [], []
     for path in files:
         d = np.load(path)
@@ -124,8 +125,7 @@ def load_av_tracks(files, feature_type, audio_dir):
         videos.append((audio['frame'], audio['features']))
         lookup = np.searchsorted(audio['frame'], d['frame'])
         a_all = audio['features'][lookup]
-        points = d['landmarks'][:, LIP] if feature_type == 'LipShape' else d['landmarks']
-        x_all = normalize_shape_frames(points)
+        x_all = shape_features(d['landmarks'], feature_type, normalization)
         for entity in np.unique(d['entity']):
             rows = np.flatnonzero(d['entity'] == entity)
             rows = rows[np.argsort(d['frame'][rows], kind='stable')]
@@ -302,6 +302,10 @@ def main():
                    help='frames of the other stream each frame attends to (cross-attention)')
     p.add_argument('--lstm_dims', type=int, default=32,
                    help='LSTM units; other than 32 needs --from_scratch')
+    p.add_argument('--normalization', choices=['max', 'roll', 'distance'], default='max',
+                   help='landmark normalisation (asd4hri.models.shape_features)')
+    p.add_argument('--visual', help='.keras visual causal model to start from (default: the '
+                                    'released <Lip|Face>ShapeCausal_ava)')
     p.add_argument('--from_scratch', action='store_true',
                    help='random start instead of the visual *_ava weights')
     p.add_argument('--tag', default='', help='suffix of the output names (variant sweeps)')
@@ -326,8 +330,9 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     name = f'{args.feature_type}AV_ava' + (f'_{args.tag}' if args.tag else '')
     train_files, val_files = split_videos(files)
-    train, train_videos = load_av_tracks(train_files, args.feature_type, args.audio_dir)
-    val, _ = load_av_tracks(val_files, args.feature_type, args.audio_dir)
+    train, train_videos = load_av_tracks(train_files, args.feature_type, args.audio_dir,
+                                         args.normalization)
+    val, _ = load_av_tracks(val_files, args.feature_type, args.audio_dir, args.normalization)
     num_landmarks = train[0][0].shape[1]
     print(f'{len(train_files)} train videos / {len(train)} tracks / '
           f'{sum(len(t[2]) for t in train)} frames; {len(val_files)} held-out videos / '
@@ -337,12 +342,15 @@ def main():
     if args.lstm_dims != 32 and not args.from_scratch:
         raise SystemExit('--lstm_dims other than 32 needs --from_scratch (the visual model has 32)')
     model = buildCausalAVFeatureLSTM(num_landmarks, FRAME_AUDIO_DIMS, args.audio_embed,
-                                     lstm_dims=args.lstm_dims,
+                                     lstm_dims=args.lstm_dims, point_dims=train[0][0].shape[-1],
                                      audio_mean=train_audio.mean(0), audio_var=train_audio.var(0),
                                      fusion=args.fusion, attn_units=args.attn_units,
                                      heads=args.heads, span=args.attn_span)
     if not args.from_scratch:
-        visual, _ = load_vvad_classifier(f'{args.feature_type}Causal_ava')
+        if args.visual:
+            visual = keras.models.load_model(args.visual)
+        else:
+            visual, _ = load_vvad_classifier(f'{args.feature_type}Causal_ava')
         init_av_from_visual(model, visual)
     model.compile(loss='binary_crossentropy', optimizer=keras.optimizers.Adam(args.lr),
                   metrics=['accuracy'])
@@ -367,7 +375,7 @@ def main():
         dev_name, dirs = spec.split('=', 1)
         lm_dir, audio_dir = dirs.split(':', 1)
         dev[dev_name], _ = load_av_tracks(sorted(Path(lm_dir).glob('*.npz')), args.feature_type,
-                                          audio_dir)
+                                          audio_dir, args.normalization)
 
     class HeldOutAP(keras.callbacks.Callback):
         """Logs ``val_ap``, ``val_ap_mismatched`` and ``dev_ap_<name>`` after every epoch.
