@@ -12,7 +12,6 @@
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>vision_msgs</exec_depend>
   <exec_depend>audio_common_msgs</exec_depend>
-  <exec_depend>cv_bridge</exec_depend>
   <exec_depend>launch_ros</exec_depend>
 
   <test_depend>python3-pytest</test_depend>

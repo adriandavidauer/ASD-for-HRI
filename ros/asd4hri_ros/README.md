@@ -10,7 +10,7 @@ this package in a colcon workspace:
 ```bash
 pip install asd4hri            # or: pip install -e /path/to/ASD-for-HRI
 asd4hri-download LipShapeCausal_ava YuNet   # optional: fetch the models ahead of time
-sudo apt install ros-$ROS_DISTRO-vision-msgs ros-$ROS_DISTRO-audio-common-msgs ros-$ROS_DISTRO-cv-bridge
+sudo apt install ros-$ROS_DISTRO-vision-msgs ros-$ROS_DISTRO-audio-common-msgs
 cd ~/ros2_ws/src && ln -s /path/to/ASD-for-HRI/ros/asd4hri_ros .
 cd ~/ros2_ws && colcon build --packages-select asd4hri_ros && source install/setup.bash
 ```

@@ -73,3 +73,21 @@ def test_vision_only_ignores_audio():
     core.add_audio(np.zeros(160, np.int16), 1.0)
     core.process(np.zeros((4, 4, 3), np.uint8), 2.0)
     assert pipeline.audio == [] and pipeline.timestamps == [None]
+
+
+def test_image_encodings_become_rgb():
+    """bgr8 with row padding, rgba8 and mono8 all give the same RGB pixels; and back."""
+    from asd4hri_ros.core import image_to_rgb, rgb_to_image_fields
+    rgb = np.arange(2 * 3 * 3, dtype=np.uint8).reshape(2, 3, 3)
+    bgr = np.concatenate([rgb[:, :, ::-1].reshape(2, 9), np.zeros((2, 3), np.uint8)], axis=1)
+    np.testing.assert_array_equal(image_to_rgb(2, 3, 'bgr8', 12, bgr.tobytes()), rgb)
+    rgba = np.concatenate([rgb, np.full((2, 3, 1), 255, np.uint8)], axis=2)
+    np.testing.assert_array_equal(image_to_rgb(2, 3, 'rgba8', 12, rgba.tobytes()), rgb)
+    mono = image_to_rgb(1, 2, 'mono8', 2, bytes([7, 9]))
+    assert mono.shape == (1, 2, 3) and mono[0, 1].tolist() == [9, 9, 9]
+    f = rgb_to_image_fields(rgb)
+    np.testing.assert_array_equal(image_to_rgb(f['height'], f['width'], f['encoding'], f['step'],
+                                               f['data']), rgb)
+    import pytest
+    with pytest.raises(ValueError):
+        image_to_rgb(1, 1, '16UC1', 2, bytes(2))

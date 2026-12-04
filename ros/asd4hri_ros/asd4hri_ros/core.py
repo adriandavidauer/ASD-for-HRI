@@ -31,6 +31,51 @@ def pcm_to_mono16k(data, sample_rate=SAMPLE_RATE, channels=1):
     return np.clip(np.round(samples), -32768, 32767).astype(np.int16)
 
 
+ENCODINGS = {'rgb8': (3, None), 'bgr8': (3, [2, 1, 0]), 'rgba8': (4, [0, 1, 2]),
+             'bgra8': (4, [2, 1, 0]), 'mono8': (1, None)}
+
+
+def image_to_rgb(height, width, encoding, step, data):
+    """Convert the fields of a ``sensor_msgs/Image`` to an RGB array (no ``cv_bridge`` needed).
+
+    Args:
+        height: Rows.
+        width: Columns.
+        encoding: One of ``ENCODINGS`` (8 bit per channel).
+        step: Bytes per row (may include padding).
+        data: The pixel bytes.
+
+    Returns:
+        numpy.ndarray: ``(height, width, 3)`` uint8.
+
+    Raises:
+        ValueError: For another encoding.
+    """
+    if encoding not in ENCODINGS:
+        raise ValueError(f'unsupported image encoding {encoding!r}; use one of {list(ENCODINGS)}')
+    channels, order = ENCODINGS[encoding]
+    rows = np.frombuffer(bytes(data), np.uint8).reshape(height, step)
+    image = rows[:, :width * channels].reshape(height, width, channels)
+    if channels == 1:
+        return np.repeat(image, 3, axis=2)
+    return np.ascontiguousarray(image if order is None else image[:, :, order])
+
+
+def rgb_to_image_fields(image):
+    """The fields of a ``sensor_msgs/Image`` for an RGB array.
+
+    Args:
+        image: ``(height, width, 3)`` uint8.
+
+    Returns:
+        dict: ``height``, ``width``, ``encoding`` ('rgb8'), ``is_bigendian``, ``step``, ``data``.
+    """
+    image = np.ascontiguousarray(image, dtype=np.uint8)
+    h, w = image.shape[:2]
+    return {'height': h, 'width': w, 'encoding': 'rgb8', 'is_bigendian': 0, 'step': w * 3,
+            'data': image.tobytes()}
+
+
 class AsdCore:
     """Runs ``asd4hri.asd.ASD`` on live frames and audio chunks.
 

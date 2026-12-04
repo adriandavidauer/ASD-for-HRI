@@ -1,8 +1,8 @@
 """ROS 2 node for active speaker detection with asd4hri (#142).
 
 Subscribes:
-    ``image`` (``sensor_msgs/Image``): camera frames, any encoding ``cv_bridge`` converts to
-        RGB. Best effort with depth 1, so a slow model skips frames instead of lagging.
+    ``image`` (``sensor_msgs/Image``): camera frames, ``rgb8``, ``bgr8``, ``rgba8``, ``bgra8`` or
+        ``mono8``. Best effort with depth 1, so a slow model skips frames instead of lagging.
     ``audio`` (``audio_common_msgs/AudioData``): S16LE PCM, e.g. from ``audio_capture``; only
         used with an audio gate. Format via the parameters ``audio_sample_rate`` and
         ``audio_channels``.
@@ -24,7 +24,7 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 
-from .core import AsdCore, pcm_to_mono16k
+from .core import AsdCore, image_to_rgb, pcm_to_mono16k, rgb_to_image_fields
 
 
 def _stamp_s(stamp):
@@ -46,7 +46,6 @@ class AsdNode(Node):
         """Declare the parameters, build the pipeline and connect the topics."""
         super().__init__('asd4hri')
         from audio_common_msgs.msg import AudioData
-        from cv_bridge import CvBridge
         from sensor_msgs.msg import Image
         from std_msgs.msg import Bool
         from vision_msgs.msg import Detection2DArray
@@ -66,7 +65,6 @@ class AsdNode(Node):
             decision_threshold=get['decision_threshold'],
             averaging_window_size=get['averaging_window_size'],
             annotate_output=get['publish_annotated'], profile=False)
-        self.bridge = CvBridge()
         self.detections = self.create_publisher(Detection2DArray, '~/detections', 10)
         self.active = self.create_publisher(Bool, '~/active_speaker', 10)
         self.annotated = (self.create_publisher(Image, '~/annotated', 10)
@@ -95,7 +93,7 @@ class AsdNode(Node):
         """
         from std_msgs.msg import Bool
         from vision_msgs.msg import Detection2D, Detection2DArray, ObjectHypothesisWithPose
-        image = self.bridge.imgmsg_to_cv2(msg, desired_encoding='rgb8')
+        image = image_to_rgb(msg.height, msg.width, msg.encoding, msg.step, msg.data)
         faces, annotated = self.core.process(image, _stamp_s(msg.header.stamp))
         out = Detection2DArray(header=msg.header)
         for i, face in enumerate(faces):
@@ -115,8 +113,8 @@ class AsdNode(Node):
         self.detections.publish(out)
         self.active.publish(Bool(data=any(f['speaking'] for f in faces)))
         if self.annotated is not None:
-            ann = self.bridge.cv2_to_imgmsg(annotated, encoding='rgb8')
-            ann.header = msg.header
+            from sensor_msgs.msg import Image
+            ann = Image(header=msg.header, **rgb_to_image_fields(annotated))
             self.annotated.publish(ann)
 
 
