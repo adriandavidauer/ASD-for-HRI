@@ -126,7 +126,11 @@ class CausalCrossAttention(keras.layers.Layer):
     """
 
     def __init__(self, units=32, heads=4, span=10, **kwargs):
-        """Store the sizes."""
+        """Store the sizes.
+
+        Raises:
+            ValueError: If ``units`` is not divisible by ``heads``.
+        """
         span = kwargs.pop('window', span)          # models saved before the rename
         super().__init__(**kwargs)
         if units % heads:
@@ -178,11 +182,19 @@ class CausalCrossAttention(keras.layers.Layer):
         return ops.matmul(ops.reshape(out, (b, t, self.units)), self.wo)
 
     def compute_output_shape(self, input_shape):
-        """``(B, T, units)``."""
+        """Output shape for the shapes of ``[query, key]``.
+
+        Returns:
+            tuple: ``(B, T, units)``.
+        """
         return tuple(input_shape[0][:-1]) + (self.units,)
 
     def get_config(self):
-        """Sizes for saving."""
+        """The layer's configuration, for saving.
+
+        Returns:
+            dict: The base configuration plus ``units``, ``heads`` and ``span``.
+        """
         return {**super().get_config(), 'units': self.units, 'heads': self.heads,
                 'span': self.span}
 

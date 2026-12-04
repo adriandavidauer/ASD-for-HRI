@@ -45,7 +45,7 @@ from tqdm import tqdm
 from .processors import *
 from .timing import StageTimer, NULL_TIMER
 from .av import AV_PREFIX, AVClassifier, av_architectures, frame_audio_features
-from .models import StreamingFeatureLSTM, normalize_shape_frames
+from .models import NORMALIZATIONS, StreamingFeatureLSTM, shape_features
 from .vad import GATE_MODES, VAD_OPTIONS, VoiceActivity, gate
 
 # end file header
@@ -55,17 +55,35 @@ __author__      = 'Adrian Auer'
 Architecture_Options = ['VVAD-LRS3-LSTM', 'CNN2Plus1D', 'CNN2Plus1D_Filters', 'CNN2Plus1D_Layers',
                         'CNN2Plus1D_Light', 'LipShape', 'FaceShape',
                         'LipShapeCausal', 'FaceShapeCausal',
-                        'LipShapeCausal_ava', 'FaceShapeCausal_ava',
-                        'LipShapeAV_ava', 'FaceShapeAV_ava']
+                        'LipShapeCausal_ava', 'FaceShapeCausal_ava']
 
 # Causal landmark models (#45): one prediction per frame from that frame and the frames before.
 # The ``_ava`` ones are fine-tuned on AVA-ActiveSpeaker (#92).
 Causal_Architectures = ['LipShapeCausal', 'FaceShapeCausal',
-                        'LipShapeCausal_ava', 'FaceShapeCausal_ava',
-                        'LipShapeAV_ava', 'FaceShapeAV_ava']
-# Causal landmark models that also take the audio of each frame (#139); streaming only
-AV_Shape_Architectures = ['LipShapeAV_ava', 'FaceShapeAV_ava']
+                        'LipShapeCausal_ava', 'FaceShapeCausal_ava']
+# Released causal landmark models that also take the audio of each frame (#139); streaming
+# only. None is released yet: an audio-visual landmark model runs from its .keras file
+# (``architecture='path/model.keras'``, see ``is_model_file``).
+AV_Shape_Architectures = []
 Causal_Modes = ['streaming', 'window']
+# where the landmarks of the landmark models come from (#139): dlib on the face crop, or the
+# tracked MediaPipe face mesh lips (asd4hri.mesh; causal LipShape models only)
+Landmark_Options = ['dlib', 'mesh']
+
+
+def is_model_file(architecture):
+    """Whether ``architecture`` is the path of a causal landmark ``.keras`` model (#139).
+
+    Such a model is used like the released causal ones: one input ``(B, T, points, dims)``
+    (visual) or two (plus the audio features, audio-visual).
+
+    Args:
+        architecture: An architecture name or a path.
+
+    Returns:
+        bool: True for an existing ``.keras`` file.
+    """
+    return str(architecture).endswith('.keras') and Path(architecture).is_file()
 
 FaceDetector_Options = ['YuNet', 'HaarCascade', 'RetinaFace', 'InsightFace', 'YOLOv10-Face']
 
@@ -94,6 +112,10 @@ def load_vvad_classifier(architecture):
         return (VVAD_LRS3_LSTM(weights='VVAD_LRS3'), (38, 96, 96, 3))
     elif architecture.startswith('CNN2Plus1D'):
         return (CNN2Plus1D(weights='VVAD_LRS3', architecture=str(architecture)), (38, 96, 96, 3))
+    elif is_model_file(architecture):
+        import asd4hri.models  # noqa: F401  (registers the custom layers)
+        model = load_model(str(architecture))
+        return model, (None,) + tuple(model.inputs[0].shape[2:])
     elif architecture in Causal_Architectures:
         filename = f'{architecture}.keras'
         download_model(filename)
@@ -137,11 +159,16 @@ class ClassifyVVAD(Processor):
         shape_passes: dlib passes per face for the landmark models (``GetShapeFeatures``).
         shape_start_box: Box of dlib's first pass, a key of ``SHAPE_START_BOXES``
             (``GetShapeFeatures``, #105).
+        landmarks: 'dlib' (landmarks from the face crops) or 'mesh' (causal LipShape models
+            only): the caller passes the lip points (``asd4hri.mesh.MeshLipTracker``) instead
+            of face images.
+        shape_normalization: Per-frame landmark normalisation of the causal landmark models,
+            one of ``asd4hri.models.NORMALIZATIONS``; the one the model was trained with.
     """
     def __init__(self, architecture='CNN2Plus1D_Light',
                  stride=38, averaging_window_size=2, weighted=False, max_consecutive_empty=5,
                  timer=None, causal_mode='streaming', window_size=38, shape_passes=1,
-                 shape_start_box='none'):
+                 shape_start_box='none', landmarks='dlib', shape_normalization='max'):
         """Load the classifier and assemble the preprocessing, buffering and averaging steps.
 
         ``timer`` is an optional ``StageTimer`` that records the time of every step (#76).
@@ -149,19 +176,27 @@ class ClassifyVVAD(Processor):
 
         Raises:
             ValueError: If an audio-visual landmark model gets a ``causal_mode`` other than
-                'streaming'.
+                'streaming', or for mesh landmarks with a model that is not a causal LipShape
+                model.
         """
         super(ClassifyVVAD, self).__init__()
         self.timer = timer or NULL_TIMER
-        assert architecture in Architecture_Options, f"'{architecture}' is not in {Architecture_Options}"
+        model_file = is_model_file(architecture)
+        assert model_file or architecture in Architecture_Options, \
+            f"'{architecture}' is not in {Architecture_Options} and not a .keras file"
         assert causal_mode in Causal_Modes, f"'{causal_mode}' is not in {Causal_Modes}"
+        assert landmarks in Landmark_Options, f"'{landmarks}' is not in {Landmark_Options}"
+        assert shape_normalization in NORMALIZATIONS, \
+            f"'{shape_normalization}' is not in {NORMALIZATIONS}"
 
         self.classifier, input_size = load_vvad_classifier(architecture)
-        self.causal = architecture in Causal_Architectures
+        self.causal = model_file or architecture in Causal_Architectures
         self.causal_mode = causal_mode
+        self.landmarks, self.shape_normalization = landmarks, shape_normalization
         # audio-visual landmark model (#139): also gets the audio of each frame (set_audio,
         # timestamp); only streamed, the numpy LSTM shares the frame's audio among the faces
-        self.uses_audio = architecture in AV_Shape_Architectures
+        self.uses_audio = (architecture in AV_Shape_Architectures
+                           or (model_file and len(self.classifier.inputs) == 2))
         if self.uses_audio and causal_mode != 'streaming':
             raise ValueError(f"{architecture} only supports causal_mode='streaming'")
         self.audio, self.fps, self.timestamp = np.zeros(0, np.int16), 25.0, None
@@ -171,11 +206,12 @@ class ClassifyVVAD(Processor):
             stride = 1
             self.stream = StreamingFeatureLSTM(self.classifier) if causal_mode == 'streaming' else None
             # compiled once for any batch size and length; eager Keras calls cost ~20 ms each
-            num_landmarks = input_size[1]
+            num_landmarks, point_dims = input_size[1], input_size[2]
             if not self.uses_audio:
                 self._window_fn = tf.function(
                     lambda x: self.classifier(x, training=False),
-                    input_signature=[tf.TensorSpec([None, None, num_landmarks, 2], tf.float32)])
+                    input_signature=[tf.TensorSpec([None, None, num_landmarks, point_dims],
+                                                   tf.float32)])
             self.missed = {}
             self.max_consecutive_empty = max_consecutive_empty
         # Dummy predict to fully initialize
@@ -186,13 +222,18 @@ class ClassifyVVAD(Processor):
             self.classifier(np.zeros((1,) + tuple(input_size)))
 
         self.class_names = get_class_names('VVAD_LRS3')
-        self.is_shape = 'Shape' in architecture
+        self.is_shape = model_file or 'Shape' in architecture
+        # 'LipShape' selects the 20 lip points, also for LipShapeCausal and LipShapeCausal_ava
+        lips = input_size[1] == 20 if model_file else architecture.startswith('LipShape')
+        self.shape_type = 'LipShape' if lips else 'FaceShape'
+        if landmarks == 'mesh' and not (self.causal and lips):
+            raise ValueError('mesh landmarks need a causal LipShape model')
 
         # works on a batch of face images, not on a batch of samples, so it runs before buffering
-        if self.is_shape:
-            # 'LipShape' selects the 20 lip points, also for LipShapeCausal and LipShapeCausal_ava
-            shape = 'LipShape' if architecture.startswith('LipShape') else 'FaceShape'
-            self.preprocess = GetShapeFeatures(architecture=shape,
+        if self.is_shape and landmarks == 'mesh':
+            self.preprocess = lambda points: points        # the caller passes the lip points
+        elif self.is_shape:
+            self.preprocess = GetShapeFeatures(architecture=self.shape_type,
                                                passes=shape_passes,
                                                start_box=shape_start_box)
         else:
@@ -260,7 +301,7 @@ class ClassifyVVAD(Processor):
         """
         timer, n = self.timer, len(features)
         keys = list(ids) if ids is not None else list(range(n))
-        frames = [normalize_shape_frames(f) for f in features]
+        frames = [shape_features(f, self.shape_type, self.shape_normalization) for f in features]
         if self.causal_mode == 'streaming':
             audio = None
             if self.uses_audio and n:
@@ -373,12 +414,18 @@ class ASD(Processor):
             ``set_audio`` and the frame timestamps.
         gate_mode: How score and speech probability are combined, one of
             ``asd4hri.vad.GATE_MODES``; see ``asd4hri.vad.gate``.
+        landmarks: Landmarks of the causal LipShape models: 'dlib' on the face crop, or
+            'mesh', the MediaPipe face mesh lips tracked per face on the whole frame
+            (``asd4hri.mesh.MeshLipTracker``, #139). ``architecture`` may also be the path of
+            a causal ``.keras`` landmark model.
+        shape_normalization: Landmark normalisation the causal landmark model was trained
+            with (``asd4hri.models.shape_features``).
     """
     def __init__(self, architecture='CNN2Plus1D_Light', stride=2, averaging_window_size=3, decision_threshold=0.5,
                  weighted= True, max_consecutive_empty=2, annotate_output=False, detector='YuNet', input_size=None, face_tracking_approach='sort',
                  profile=True, causal_mode='streaming', window_size=38, av_window=25,
                  audio_fallback='noise', shape_passes=1, shape_start_box='none', audio_gate='none',
-                 gate_mode='product'):
+                 gate_mode='product', landmarks='dlib', shape_normalization='max'):
         """Build the face detection, cropping and classification steps.
 
         Raises:
@@ -430,6 +477,7 @@ class ASD(Processor):
             architecture=architecture, max_consecutive_empty=max_consecutive_empty,
             timer=self.timer, causal_mode=causal_mode, window_size=window_size,
             shape_passes=shape_passes, shape_start_box=shape_start_box,
+            landmarks=landmarks, shape_normalization=shape_normalization,
         )
         self.class_names = list(get_class_names('VVAD_LRS3'))
         corrected_class_names = [self.class_names[1], self.class_names[0]] # in PAZ the order is speaking, not-speaking but we need it the other way around.
@@ -444,6 +492,12 @@ class ASD(Processor):
         else:
             self.vvad = ClassifyVVAD(**self.vvad_args)
             self.classifier = AddClassAndScoreToBoxes(self.vvad, class_names=corrected_class_names, decision_threshold=decision_threshold)
+        # mesh lips (#139): tracked per face over the frames, on the whole frame
+        self.mesh = None
+        if landmarks == 'mesh':
+            from .mesh import MeshLipTracker
+            self.mesh = MeshLipTracker()
+        self.frame_index = 0
         
 
         self.class_names.append('No Prediction yet')
@@ -535,6 +589,26 @@ class ASD(Processor):
                     else:
                         box.score = float(score)
                         box.class_name = self.corrected_class_names[int(score > self.decision_threshold)]
+            elif self.mesh is not None:
+                # the tracker works on the whole frame; detector boxes are squared as for the
+                # crops, given boxes (e.g. AVA's) are used as they are, as in the training
+                with timer.stage('crop', n):
+                    if detected:
+                        boxes2D = self.square(boxes2D)
+                    boxes2D = self.clip(image, boxes2D)
+                keys = list(ids) if ids is not None else list(range(n))
+                with timer.stage('landmarks', n):
+                    lips, _ = self.mesh(image, [b.coordinates for b in boxes2D], keys,
+                                        self.frame_index)
+                valid = [k for k, points in enumerate(lips) if points is not None]
+                for k, box in enumerate(boxes2D):
+                    if k not in valid:
+                        box.score, box.class_name = -1.0, 'No Prediction yet'
+                self.vvad.timestamp = timestamp
+                kept = self.classifier([lips[k] for k in valid], [boxes2D[k] for k in valid],
+                                       [keys[k] for k in valid])
+                for k, box in zip(valid, kept):
+                    boxes2D[k] = box
             else:
                 with timer.stage('crop', n):
                     boxes2D = self.square(boxes2D)
@@ -548,6 +622,7 @@ class ASD(Processor):
             if self.vad is not None and timestamp is not None:
                 self._gate(boxes2D, timestamp)
 
+            self.frame_index += 1
             # only if flag is set
             if self.annotate_output:
                 with timer.stage('annotate', n):

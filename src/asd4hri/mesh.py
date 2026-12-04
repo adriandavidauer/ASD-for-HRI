@@ -12,9 +12,13 @@ needed, which also keeps faces it would miss (small, blurred). In a video, ``tra
 from the previous frame's landmarks instead, one pass per frame, as MediaPipe's video mode.
 
 Only TensorFlow Lite is needed (``tf.lite`` or ``ai_edge_litert``), not the ``mediapipe``
-package.
+package. The network is taken from MediaPipe's own ``face_landmarker.task`` (pinned version 1),
+downloaded on first use (``mesh_model_path``).
 """
 
+import hashlib
+import urllib.request
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -25,6 +29,46 @@ MESH_LIPS = [61, 40, 37, 0, 267, 270, 291, 321, 314, 17, 84, 91,
 LEFT_EYE, RIGHT_EYE = 33, 263          # outer eye corners, for the roll of the ROI
 INPUT_SIDE = 256
 MODEL_FILE = 'face_landmarks_detector.tflite'
+MODEL_SHA256 = 'c7d54204ce0448474c7f3fa9af494787c0965cbdd6f20fc72867e43046bd43d5'
+TASK_URL = ('https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/'
+            'float16/1/face_landmarker.task')
+
+
+def mesh_model_path(models_dir=None):
+    """Path of the face landmark network, downloaded from MediaPipe's model storage if missing.
+
+    The ``.task`` file is a zip archive; only ``face_landmarks_detector.tflite`` is kept, and
+    its SHA-256 is checked.
+
+    Args:
+        models_dir: Folder of the model files; None for ``src/models``.
+
+    Returns:
+        pathlib.Path: The ``.tflite`` file.
+
+    Raises:
+        RuntimeError: If the downloaded network does not have the expected hash.
+    """
+    folder = Path(models_dir) if models_dir else Path(__file__).absolute().parent.parent / 'models'
+    path = folder / MODEL_FILE
+    if path.is_file():
+        return path
+    folder.mkdir(parents=True, exist_ok=True)
+    task = folder / 'face_landmarker.task.part'
+    urllib.request.urlretrieve(TASK_URL, task)
+    try:
+        with zipfile.ZipFile(task) as archive:
+            data = archive.read(MODEL_FILE)
+    finally:
+        task.unlink(missing_ok=True)
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != MODEL_SHA256:
+        raise RuntimeError(f'{MODEL_FILE} from {TASK_URL} has SHA-256 {digest}, '
+                           f'expected {MODEL_SHA256}')
+    tmp = path.with_suffix('.part')
+    tmp.write_bytes(data)
+    tmp.replace(path)
+    return path
 
 
 def _interpreter(model_path, num_threads):
@@ -47,7 +91,7 @@ class FaceMeshLandmarks:
     """478 face mesh landmarks of the face in a given box.
 
     Args:
-        model_path: ``face_landmarks_detector.tflite``; None for ``src/models``.
+        model_path: ``face_landmarks_detector.tflite``; None for ``mesh_model_path()``.
         margin: Margin of the first crop around the square box, as a fraction of its side.
         refinements: ROI passes from the previous landmarks after the first one.
         num_threads: TFLite threads.
@@ -56,7 +100,7 @@ class FaceMeshLandmarks:
     def __init__(self, model_path=None, margin=0.25, refinements=2, num_threads=1):
         """Load the network."""
         if model_path is None:
-            model_path = Path(__file__).absolute().parent.parent / 'models' / MODEL_FILE
+            model_path = mesh_model_path()
         self.interpreter = _interpreter(model_path, num_threads)
         self.input = self.interpreter.get_input_details()[0]['index']
         outputs = {d['name']: d['index'] for d in self.interpreter.get_output_details()}
@@ -148,3 +192,78 @@ class FaceMeshLandmarks:
         for _ in range(self.refinements):
             points, presence = self._run(image, self._landmark_roi(points))
         return points.astype(np.float32), float(1.0 / (1.0 + np.exp(-presence)))
+
+
+class MeshLipTracker:
+    """The 20 mesh lip points of the faces of a video, frame by frame, tracked per face.
+
+    A face seen in the last ``max_gap`` frames is tracked from its previous landmarks (one
+    network pass, MediaPipe's video mode); a new face, or a tracked one whose landmarks left its
+    box or lost the face (presence < 0.5), gets the full start on its box (``FaceMeshLandmarks``).
+    The training landmarks (``extract_ava_landmarks --method mesh``) are made the same way.
+
+    Args:
+        mesh: A ``FaceMeshLandmarks``, or None to create one.
+        max_gap: Frames a face may be missing and still be tracked.
+    """
+
+    def __init__(self, mesh=None, max_gap=2):
+        """Keep the network and start without tracks."""
+        self.mesh = FaceMeshLandmarks() if mesh is None else mesh
+        self.max_gap = max_gap
+        self.tracks = {}                    # key -> (frame, 478 points)
+
+    @staticmethod
+    def inside(points, box, slack=0.25):
+        """Whether the centre of the landmarks lies in the box widened by ``slack``.
+
+        Args:
+            points: ``(N, 2)`` image coordinates.
+            box: ``(x_min, y_min, x_max, y_max)``.
+            slack: Widening as a fraction of the box size on every side.
+
+        Returns:
+            bool: True if inside.
+        """
+        x0, y0, x1, y1 = box
+        cx, cy = np.asarray(points).mean(0)
+        dx, dy = (x1 - x0) * slack, (y1 - y0) * slack
+        return x0 - dx <= cx <= x1 + dx and y0 - dy <= cy <= y1 + dy
+
+    def __call__(self, image, boxes, keys=None, frame=0):
+        """Lip points of every box of one RGB frame.
+
+        Args:
+            image: RGB frame (uint8).
+            boxes: ``(x_min, y_min, x_max, y_max)`` per face, in pixels.
+            keys: One hashable key per box (entity ids); None for no tracking.
+            frame: Frame index (increasing), for the tracking gap.
+
+        Returns:
+            tuple: ``(lips, presence)``: ``(20, 2)`` float32 points per box (None for a box
+            smaller than 2 pixels) and the face presence probability per box (0 for None).
+        """
+        lips, presence = [], []
+        for i, (x0, y0, x1, y1) in enumerate(boxes):
+            if x1 - x0 < 2 or y1 - y0 < 2:
+                lips.append(None)
+                presence.append(0.0)
+                continue
+            key = None if keys is None else keys[i]
+            last = self.tracks.get(key)
+            points = None
+            if last is not None and frame - last[0] <= self.max_gap:
+                points, prob = self.mesh.track(image, last[1])
+                if prob < 0.5 or not self.inside(points, (x0, y0, x1, y1)):
+                    points = None
+            if points is None:
+                points, prob = self.mesh(image, (x0, y0, x1, y1))
+            if key is not None:
+                self.tracks[key] = (frame, points)
+            lips.append(points[MESH_LIPS])
+            presence.append(prob)
+        return lips, presence
+
+    def reset(self):
+        """Forget all tracks (a new video)."""
+        self.tracks = {}

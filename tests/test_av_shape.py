@@ -159,15 +159,16 @@ def test_training_crops_mismatch_audio_with_zero_labels():
     assert not np.allclose(a[:, :, ENERGY], np.round(a[:, :, ENERGY]))
 
 
-def test_asd_runs_an_av_landmark_model_with_the_frame_audio(monkeypatch):
-    """ASD gives the frame's audio to an AV landmark model, times it, and its scores use it."""
+def test_asd_runs_an_av_landmark_model_with_the_frame_audio(tmp_path):
+    """ASD gives the frame's audio to an AV landmark model file, times it, and its scores use it."""
     av, _ = _av_model(perturb=2.0)
-    monkeypatch.setattr(asd_module, 'load_vvad_classifier', lambda arch: (av, (None, 20, 2)))
+    path = str(tmp_path / 'av.keras')
+    av.save(path)
     image = cv2.cvtColor(cv2.imread(str(IMAGE)), cv2.COLOR_BGR2RGB)
     box = (60, 40, 200, 180)
 
     def run(audio):
-        pipeline = asd_module.ASD(architecture='LipShapeAV_ava', averaging_window_size=1,
+        pipeline = asd_module.ASD(architecture=path, averaging_window_size=1,
                                   max_consecutive_empty=5)
         assert pipeline.needs_audio
         pipeline.set_audio(audio, 25.0)
@@ -183,7 +184,7 @@ def test_asd_runs_an_av_landmark_model_with_the_frame_audio(monkeypatch):
     assert not np.allclose(loud, silent)
     assert 'audio' in [row['stage'] for row in timer.summary()]
     with pytest.raises(ValueError):
-        asd_module.ClassifyVVAD(architecture='LipShapeAV_ava', causal_mode='window')
+        asd_module.ClassifyVVAD(architecture=path, causal_mode='window')
 
 
 def test_mismatched_audio_from_the_same_recording_is_shifted():

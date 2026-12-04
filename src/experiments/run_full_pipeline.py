@@ -75,6 +75,12 @@ def build_parser():
                         "'adjusted': where dlib's face detector typically puts its box in the "
                         "crops of the run's box source (the dataset's GT boxes or YuNet, #132); "
                         "'ava_gt' is the older landmark box of AVA's GT boxes (#105)")
+    p.add_argument('--landmarks', default='dlib', choices=['dlib', 'mesh'],
+                   help='Landmarks of the causal LipShape models: dlib on the face crop or the '
+                        'tracked MediaPipe face mesh lips (#139)')
+    p.add_argument('--shape_normalization', default='max', choices=['max', 'roll', 'distance'],
+                   help='Landmark normalisation the causal landmark model was trained with '
+                        '(#139); --architecture may also be a causal .keras model file')
     p.add_argument('--audio_gate', default='none', choices=['none', 'webrtc', 'silero'],
                    help='Gate every score with the per-frame speech probability of a voice '
                         'activity detector (#103)')
@@ -302,6 +308,8 @@ def run_pipeline_phase(args, video_list, result_dir, architecture, stride, groun
                 shape_start_box=start_box,
                 audio_gate=getattr(args, 'audio_gate', 'none'),
                 gate_mode=getattr(args, 'gate_mode', 'product'),
+                landmarks=getattr(args, 'landmarks', 'dlib'),
+                shape_normalization=getattr(args, 'shape_normalization', 'max'),
                 time_range=annotated_range(all_gt.get(vid)),
                 frame_crop=_frame_crop(args.dataset, video_path)
             )
