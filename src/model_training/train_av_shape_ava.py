@@ -300,6 +300,10 @@ def main():
     p.add_argument('--heads', type=int, default=4)
     p.add_argument('--attn_span', type=int, default=10,
                    help='frames of the other stream each frame attends to (cross-attention)')
+    p.add_argument('--lstm_dims', type=int, default=32,
+                   help='LSTM units; other than 32 needs --from_scratch')
+    p.add_argument('--from_scratch', action='store_true',
+                   help='random start instead of the visual *_ava weights')
     p.add_argument('--tag', default='', help='suffix of the output names (variant sweeps)')
     p.add_argument('--dev', action='append', default=[], metavar='NAME=LANDMARKS:AUDIO',
                    help='also report the per-frame AP of the best model on these landmark and '
@@ -330,12 +334,16 @@ def main():
           f'{len(val)} tracks', flush=True)
 
     train_audio = np.concatenate([t[1] for t in train])
-    visual, _ = load_vvad_classifier(f'{args.feature_type}Causal_ava')
+    if args.lstm_dims != 32 and not args.from_scratch:
+        raise SystemExit('--lstm_dims other than 32 needs --from_scratch (the visual model has 32)')
     model = buildCausalAVFeatureLSTM(num_landmarks, FRAME_AUDIO_DIMS, args.audio_embed,
+                                     lstm_dims=args.lstm_dims,
                                      audio_mean=train_audio.mean(0), audio_var=train_audio.var(0),
                                      fusion=args.fusion, attn_units=args.attn_units,
                                      heads=args.heads, span=args.attn_span)
-    init_av_from_visual(model, visual)
+    if not args.from_scratch:
+        visual, _ = load_vvad_classifier(f'{args.feature_type}Causal_ava')
+        init_av_from_visual(model, visual)
     model.compile(loss='binary_crossentropy', optimizer=keras.optimizers.Adam(args.lr),
                   metrics=['accuracy'])
     best_path = out_dir / f'{name}.keras'
@@ -375,7 +383,8 @@ def main():
                 logs[f'dev_ap_{dev_name}'] = held_out_ap(tracks=tracks)
 
     initial = held_out_ap()
-    print(f'held-out AP at the start (= visual model): {initial:.4f}', flush=True)
+    print(f'held-out AP at the start (= visual model unless --from_scratch): {initial:.4f}',
+          flush=True)
     callbacks = [
         HeldOutAP(),
         keras.callbacks.ReduceLROnPlateau(monitor='val_ap', mode='max', factor=0.3, patience=5,
