@@ -139,9 +139,27 @@ class VoiceActivity:
             audio: int16 mono samples at 16 kHz, or None / empty for no audio.
         """
         self.audio = np.zeros(0, np.int16) if audio is None else np.asarray(audio, np.int16)
-        self.position = 0
+        self.offset = 0             # absolute index of self.audio[0] (extend_audio trims)
+        self.position = 0           # absolute index of the next sample the VAD has not seen
         self.history.clear()
         self.vad.reset()
+
+    def extend_audio(self, samples, keep_s=10.0):
+        """Append live audio, e.g. from a microphone (#142).
+
+        The timestamps of ``__call__`` count from the first sample of the stream (or of the
+        track of ``set_audio``). Samples the VAD has seen and that are older than ``keep_s``
+        seconds are dropped, so memory stays bounded.
+
+        Args:
+            samples: int16 mono samples at 16 kHz.
+            keep_s: Seconds of audio to keep.
+        """
+        self.audio = np.concatenate([self.audio, np.asarray(samples, np.int16)])
+        drop = min(len(self.audio) - int(keep_s * SAMPLE_RATE), self.position - self.offset)
+        if drop > 0:
+            self.audio = self.audio[drop:]
+            self.offset += drop
 
     def __call__(self, timestamp):
         """Speech probability at ``timestamp``, from the audio before it.
@@ -155,14 +173,15 @@ class VoiceActivity:
         Returns:
             float or None: The probability, or None without audio there (no gating).
         """
-        end = min(int(timestamp * SAMPLE_RATE), len(self.audio))
+        end = min(int(timestamp * SAMPLE_RATE), self.offset + len(self.audio))
         chunk = self.vad.chunk
         if end < self.position or end - self.position > (_WARMUP_S + 1) * SAMPLE_RATE:
-            self.position = max(0, end - int(_WARMUP_S * SAMPLE_RATE))
+            self.position = max(self.offset, end - int(_WARMUP_S * SAMPLE_RATE))
             self.history.clear()
             self.vad.reset()
         while self.position + chunk <= end:
-            self.history.append(self.vad(self.audio[self.position:self.position + chunk]))
+            start = self.position - self.offset
+            self.history.append(self.vad(self.audio[start:start + chunk]))
             self.position += chunk
         return float(np.mean(self.history)) if self.history else None
 

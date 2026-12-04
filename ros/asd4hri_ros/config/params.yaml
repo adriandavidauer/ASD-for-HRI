@@ -1,0 +1,12 @@
+# Parameters of the asd4hri node; see asd4hri_ros/node.py.
+asd4hri:
+  ros__parameters:
+    architecture: LipShapeCausal_ava   # any ASD architecture, e.g. CNN2Plus1D_Light
+    detector: YuNet                    # YuNet or RetinaFace
+    audio_gate: silero                 # silero, webrtc or none (vision only, no audio topic)
+    gate_mode: product                 # how the speech probability combines with the face score
+    decision_threshold: 0.5
+    averaging_window_size: 2
+    audio_sample_rate: 16000           # format of the AudioData stream (S16LE)
+    audio_channels: 1
+    publish_annotated: false
