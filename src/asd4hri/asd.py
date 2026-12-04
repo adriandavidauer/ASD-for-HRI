@@ -94,15 +94,15 @@ def load_vvad_classifier(architecture):
         filename = f'{architecture}.keras'
         download_model(filename)
         num_landmarks = 20 if architecture.startswith('Lip') else 68
-        return (load_model(str(Path(__file__).absolute().parent.parent / "models" / filename)), (None, num_landmarks, 2))
+        return (load_model(str(models_dir() / filename)), (None, num_landmarks, 2))
     elif architecture == 'LipShape':
         filename = 'paz_LipShape_0.8958.keras'
         download_model(filename)
-        return (load_model(str(Path(__file__).absolute().parent.parent / "models" / 'paz_LipShape_0.8958.keras')), (38, 20, 2))
+        return (load_model(str(models_dir() / filename)), (38, 20, 2))
     elif architecture == 'FaceShape':
         filename = 'faceFeatureModel.keras'
         download_model(filename)
-        return (load_model(str(Path(__file__).absolute().parent.parent / "models" / 'faceFeatureModel.keras')), (38, 68, 2))
+        return (load_model(str(models_dir() / filename)), (38, 68, 2))
     else:
         raise ValueError(f"Unsupported architecture: {architecture}. Supported architectures are: {Architecture_Options}")
 

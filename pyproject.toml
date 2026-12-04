@@ -1,25 +1,32 @@
 [build-system]
-requires = ["setuptools>=61.0.0", "wheel"]
+requires = ["setuptools>=64", "setuptools-scm>=8", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "asd4hri"
-version = "0.0.0"
+dynamic = ["version"]  # from the git tag (setuptools-scm): v0.1.0 -> 0.1.0
 description = "A scalable Active Speaker Detection for Human-Robot Interaction"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [
     { name = "Adrian Auer", email = "adrian.auer@dfki.de" }
 ]
+keywords = ["active speaker detection", "human-robot interaction", "voice activity detection",
+            "lip reading", "audio-visual"]
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
     "pypaz @ git+https://github.com/adriandavidauer/paz.git", #TODO: change after PR is merged and package released
     "dlib", # TODO: fix version or upper bound at least
-    "keras==3.6.0", 
+    "keras==3.6.0",
+    # Keras' backend; the bounds of the Docker images and CI (2.18). For CUDA: the 'gpu' extra.
+    "tensorflow>=2.16,<2.19",
     "opencv-python<5", # pypaz uses cv2.SOLVEPNP_UPNP, which OpenCV 5 removed
     "tqdm", # TODO: fix version or upper bound at least
     "webrtcvad-wheels>=2.0.14,<3", # audio gate (#103); wheels for x86_64 and aarch64
@@ -30,7 +37,16 @@ dependencies = [
 
 ]
 
+[project.urls]
+Homepage = "https://github.com/adriandavidauer/ASD-for-HRI"
+Documentation = "https://adriandavidauer.github.io/ASD-for-HRI/"
+Issues = "https://github.com/adriandavidauer/ASD-for-HRI/issues"
+
+[project.scripts]
+asd4hri-download = "asd4hri.download:main"
+
 [project.optional-dependencies]
+gpu = ["tensorflow[and-cuda]>=2.16,<2.19"]
 # audio-visual baselines (TalkNet, LR-ASD, Light-ASD, LRX-ASD, FabuLight; #40, #80). The networks
 # come from pyasd (LRX-ASD repo, Apache-2.0), pinned to a commit; the weights are downloaded on
 # first use. gdown: TalkNet's original weights are on Google Drive.
@@ -67,6 +83,9 @@ docs = [
     "pymdown-extensions<12",   # 12.x breaks the code highlighting of mkdocstrings 1.0
     "mike",
 ]
+
+[tool.setuptools_scm]
+fallback_version = "0.0.0"  # e.g. a source tarball without git
 
 [tool.setuptools.packages.find]
 where = ["src"]  # Tells setuptools to look inside the src/ folder for packages

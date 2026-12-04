@@ -11,10 +11,17 @@ A scalable Active Speaker Detection for Human-Robot Interaction
 Documentation, including the API reference: [adriandavidauer.github.io/ASD-for-HRI](https://adriandavidauer.github.io/ASD-for-HRI/)
 
 ## Install
-In your Env run 
 ```bash
-pip install -r requirements.txt
+pip install .                 # from a clone; 'pip install asd4hri' once it is on PyPI (#141)
+pip install '.[gpu]'          # TensorFlow with CUDA
+asd4hri-download              # optional: fetch the default models now instead of on first use
 ```
+Models are downloaded automatically the first time they are used. `asd4hri-download --list`
+shows all of them; `asd4hri-download LipShapeCausal_ava YuNet` or `--all` fetches them ahead of
+time, e.g. for a robot without internet access. They are stored in `$ASD4HRI_MODELS` if set,
+else in `src/models` of a source checkout, else in `~/.cache/asd4hri/models`
+(`$XDG_CACHE_HOME`). For development: `pip install -e '.[dev]'` (see Contributing).
+
 ## Docker image (cluster and Raspberry Pi)
 
 One multi-arch image is built by CI (`.github/workflows/docker.yml`) from `docker/Dockerfile`:
@@ -111,7 +118,7 @@ causal scene model CAST-ASD with its AVA weights: every face is scored together 
 other faces seen in the same frames, from the raw audio. Its code (`cast-asd`), `moshi` and
 `torchaudio` are installed with `--no-deps` (see `docker/Dockerfile`), because their pins would
 replace the torch build. The other networks come from [pyasd](https://github.com/SebastianJanampa/LRX-ASD), pinned to a
-commit; the weights are downloaded on first use into `$ASD4HRI_WEIGHTS` (default `src/models`,
+commit; the weights are downloaded on first use into `$ASD4HRI_WEIGHTS` (default: the models folder above,
 in the image `/opt/asd4hri/weights`) and checked by SHA-256. TalkNet uses the authors' original
 checkpoint, because pyasd's TalkNet file is a retrained model. They
 use the video's own audio track; every face is scored for its newest frame from the last
