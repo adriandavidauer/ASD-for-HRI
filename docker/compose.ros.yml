@@ -1,0 +1,25 @@
+# The asd4hri ROS 2 node with a USB camera and a microphone (#143):
+#   docker compose -f docker/compose.ros.yml up
+# Results: ros2 topic echo /asd4hri/detections (on the host or in another container with the
+# same ROS_DOMAIN_ID). Change the devices below to the ones of your robot; `arecord -l` lists the
+# ALSA cards (audio_device e.g. hw:1,0).
+services:
+  asd4hri:
+    image: ghcr.io/adriandavidauer/asd-for-hri-ros:main
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.ros
+    network_mode: host    # ROS 2 discovery (DDS) on the robot's network
+    ipc: host             # shared memory transport with nodes on the host
+    environment:
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+    devices:
+      - /dev/video0:/dev/video0
+      - /dev/snd:/dev/snd
+    group_add:
+      - video
+      - audio
+    command: >
+      ros2 launch asd4hri_ros sensors.launch.py
+      video_device:=/dev/video0 audio_device:=''
+    restart: unless-stopped

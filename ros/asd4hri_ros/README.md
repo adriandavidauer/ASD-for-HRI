@@ -15,6 +15,27 @@ cd ~/ros2_ws/src && ln -s /path/to/ASD-for-HRI/ros/asd4hri_ros .
 cd ~/ros2_ws && colcon build --packages-select asd4hri_ros && source install/setup.bash
 ```
 
+## Docker
+
+Nothing to install but Docker (amd64 or arm64, e.g. a Raspberry Pi 5):
+
+```bash
+docker compose -f docker/compose.ros.yml up      # USB camera + microphone + node
+ros2 topic echo /asd4hri/detections              # on the host, or in the container
+```
+
+`docker/compose.ros.yml` starts `launch/sensors.launch.py` (`v4l2_camera` on `/dev/video0`,
+`audio_capture` at 16 kHz mono, and the node) with host networking, so other ROS 2 machines in
+the same `ROS_DOMAIN_ID` see the topics. For your own camera and audio topics run only the node:
+
+```bash
+docker run --rm --network host --ipc host ghcr.io/adriandavidauer/asd-for-hri-ros:main \
+    ros2 launch asd4hri_ros asd4hri.launch.py image:=/camera/image_raw audio:=/audio
+```
+
+The image (`docker/Dockerfile.ros`, ROS 2 Jazzy) contains the models of the default
+parameters, so it starts offline; other architectures are downloaded on first use.
+
 ## Run
 
 ```bash

@@ -13,6 +13,9 @@
   <exec_depend>vision_msgs</exec_depend>
   <exec_depend>audio_common_msgs</exec_depend>
   <exec_depend>launch_ros</exec_depend>
+  <!-- only for launch/sensors.launch.py -->
+  <exec_depend>v4l2_camera</exec_depend>
+  <exec_depend>audio_capture</exec_depend>
 
   <test_depend>python3-pytest</test_depend>
 
