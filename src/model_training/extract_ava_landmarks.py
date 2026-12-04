@@ -102,19 +102,44 @@ class FaceLandmarks:
 
 
 class MeshLips:
-    """The 20 mesh lip points of every GT box of one frame (``--method mesh``)."""
+    """The 20 mesh lip points of every GT box of one frame (``--method mesh``).
+
+    A face seen in the last ``MAX_TRACK_GAP`` frames is tracked from its previous landmarks
+    (one network pass, MediaPipe's video mode); a new face, or a tracked one whose landmarks
+    left its GT box or lost the face (presence < 0.5), gets the full start on the box.
+    """
+
+    MAX_TRACK_GAP = 2
 
     def __init__(self):
         """Load the mesh network (one thread, the videos run in parallel)."""
-        from asd4hri.mesh import FaceMeshLandmarks
-        self.mesh = FaceMeshLandmarks(num_threads=1)
+        import cv2
 
-    def __call__(self, image, boxes):
+        from asd4hri.mesh import FaceMeshLandmarks
+        cv2.setNumThreads(1)
+        self.mesh = FaceMeshLandmarks(num_threads=1)
+        self.tracks = {}                    # entity -> (frame index, 478 points)
+
+    @staticmethod
+    def _inside(points, box, slack=0.25):
+        """Whether the centre of the landmarks lies in the box widened by ``slack``.
+
+        Returns:
+            bool: True if inside.
+        """
+        x0, y0, x1, y1 = box
+        cx, cy = points.mean(0)
+        dx, dy = (x1 - x0) * slack, (y1 - y0) * slack
+        return x0 - dx <= cx <= x1 + dx and y0 - dy <= cy <= y1 + dy
+
+    def __call__(self, image, boxes, ids=None, frame=None):
         """Lip points of every box of one RGB frame.
 
         Args:
             image: RGB frame.
             boxes: ``paz`` Box2D list in pixels.
+            ids: Entity ids of the boxes, to track them; None for no tracking.
+            frame: Video frame index (with ``ids``).
 
         Returns:
             tuple: ``(lips, sizes, keep, presence)``, as ``FaceLandmarks`` plus the presence.
@@ -125,7 +150,17 @@ class MeshLips:
             x0, y0, x1, y1 = box.coordinates
             if x1 - x0 < 2 or y1 - y0 < 2:
                 continue
-            points, prob = self.mesh(image, (x0, y0, x1, y1))
+            key = None if ids is None else ids[i]
+            last = self.tracks.get(key)
+            points = None
+            if last is not None and frame - last[0] <= self.MAX_TRACK_GAP:
+                points, prob = self.mesh.track(image, last[1])
+                if prob < 0.5 or not self._inside(points, (x0, y0, x1, y1)):
+                    points = None
+            if points is None:
+                points, prob = self.mesh(image, (x0, y0, x1, y1))
+            if key is not None:
+                self.tracks[key] = (frame, points)
             lips.append(points[MESH_LIPS])
             sizes.append(max(x1 - x0, y1 - y0))
             keep.append(i)
@@ -176,7 +211,7 @@ def extract_video(video_path, csv_path, out_path, passes=1, method='dlib'):
                 boxes, ids = index.boxes2D(gt_frame, width, height)
                 image = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 if mesh:
-                    points, sizes, keep, presence = face(image, boxes)
+                    points, sizes, keep, presence = face(image, boxes, ids, frame_idx)
                 else:
                     points, sizes, keep = face(image, boxes)
                     presence = [1.0] * len(keep)

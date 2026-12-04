@@ -8,7 +8,8 @@ expects a face crop that is centred, rotated upright and scaled like MediaPipe's
 ROI, so it is run like MediaPipe tracks a face: a first pass on the given box with some margin,
 then ``refinements`` passes on the ROI from the previous landmarks (centre and size of their
 bounding box times 1.5, rolled so that the eyes are level). MediaPipe's face detector is not
-needed, which also keeps faces it would miss (small, blurred).
+needed, which also keeps faces it would miss (small, blurred). In a video, ``track`` starts
+from the previous frame's landmarks instead, one pass per frame, as MediaPipe's video mode.
 
 Only TensorFlow Lite is needed (``tf.lite`` or ``ai_edge_litert``), not the ``mediapipe``
 package.
@@ -118,6 +119,19 @@ class FaceMeshLandmarks:
         rot = np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]) * scale
         shift = centre - rot @ np.array([INPUT_SIDE / 2, INPUT_SIDE / 2])
         return np.hstack([rot, shift[:, None]])
+
+    def track(self, image, points):
+        """Landmarks from the previous frame's landmarks: one pass on their ROI (video mode).
+
+        Args:
+            image: RGB image (uint8).
+            points: ``(478, 2)`` landmarks of the same face in the previous frame.
+
+        Returns:
+            tuple: ``(points, presence)`` as ``__call__``.
+        """
+        points, presence = self._run(image, self._landmark_roi(points))
+        return points.astype(np.float32), float(1.0 / (1.0 + np.exp(-presence)))
 
     def __call__(self, image, box):
         """Landmarks of the face in ``box``.
