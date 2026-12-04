@@ -513,6 +513,7 @@ class StreamingFeatureLSTM:
         h = self._sigmoid(z[:, 3 * u:]) * np.tanh(c)
         for k, key in enumerate(ids):
             self.states[key] = (h[k], c[k])
+        self.last_h = h
         y = np.maximum(0.0, (h * self.bn_scale + self.bn_shift) @ self.w1 + self.b1)
         return self._sigmoid(y @ self.w2 + self.b2).reshape(-1)
 
@@ -528,3 +529,82 @@ class StreamingFeatureLSTM:
         self.states = {}
         if self.xattn:
             self.history = {}
+
+
+def scene_features(states, video, frame):
+    """Per-row scene features: own state plus mean and max over the other faces of the frame (#139).
+
+    Args:
+        states: ``(N, D)`` per-face states (``StreamingFeatureLSTM.last_h`` and the score as
+            last column).
+        video: ``(N,)`` video index of each row.
+        frame: ``(N,)`` frame of each row.
+
+    Returns:
+        numpy.ndarray: ``(N, 3 D + 1)`` float32: own state, mean and max of the others' states
+        (zeros without others) and ``log1p`` of the number of other faces.
+    """
+    order = np.lexsort((frame, video))
+    s = np.asarray(states, np.float32)[order]
+    key = np.asarray(video)[order].astype(np.int64) * 10_000_000 + np.asarray(frame)[order]
+    starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
+    sizes = np.diff(np.r_[starts, len(key)])
+    group = np.repeat(np.arange(len(starts)), sizes)
+    n = sizes[group][:, None].astype(np.float32)
+    total = np.add.reduceat(s, starts, axis=0)[group]
+    mean_others = np.where(n > 1, (total - s) / np.maximum(n - 1, 1), 0)
+    top = np.maximum.reduceat(s, starts, axis=0)[group]
+    is_top = s >= top
+    second = np.maximum.reduceat(np.where(is_top, -np.inf, s), starts, axis=0)[group]
+    max_others = np.where(is_top, second, top)
+    max_others = np.where((n > 1) & np.isfinite(max_others), max_others, 0)
+    out = np.concatenate([s, mean_others, max_others, np.log1p(n - 1)], axis=1)
+    result = np.empty_like(out)
+    result[order] = out
+    return result
+
+
+class SceneHead:
+    """Rescore all faces of one frame against each other, in numpy (#139).
+
+    Runs a scene head of ``train_scene_head`` (``Normalization`` and ``Dense`` layers) on the
+    ``scene_features`` of the faces of one frame.
+
+    Args:
+        model: The scene head Keras model, or the path of its ``.keras`` file.
+    """
+
+    def __init__(self, model):
+        """Copy the weights out of the Keras model."""
+        if not isinstance(model, keras.Model):
+            model = load_model(model)
+        self.layers = []
+        for layer in model.layers:
+            if isinstance(layer, keras.layers.Normalization):
+                mean = np.asarray(layer.mean, np.float32).reshape(-1)
+                std = np.sqrt(np.asarray(layer.variance, np.float32).reshape(-1))
+                self.layers.append(('norm', mean, np.maximum(std, 1e-7)))
+            elif isinstance(layer, Dense):
+                w, b = layer.get_weights()
+                self.layers.append((layer.activation.__name__, w, b))
+        self.dims = model.inputs[0].shape[-1]
+
+    def __call__(self, states):
+        """New scores for the faces of one frame.
+
+        Args:
+            states: ``(n, D)`` per-face states of the frame, the score as last column.
+
+        Returns:
+            numpy.ndarray: ``(n,)`` speaking probabilities.
+        """
+        n = len(states)
+        x = scene_features(states, np.zeros(n), np.zeros(n))
+        for kind, a, b in self.layers:
+            if kind == 'norm':
+                x = (x - a) / b
+            else:
+                x = x @ a + b
+                x = np.maximum(x, 0.0) if kind == 'relu' else (
+                    1.0 / (1.0 + np.exp(-x)) if kind == 'sigmoid' else x)
+        return x.reshape(-1)

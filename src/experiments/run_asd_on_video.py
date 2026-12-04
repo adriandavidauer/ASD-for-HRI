@@ -196,7 +196,7 @@ def run_asd_on_video(video_path,
                     av_window=25, audio_fallback='noise', use_audio=True,
                     time_range=None, frame_crop=None, shape_passes=1, shape_start_box='none',
                     audio_gate='none', gate_mode='product', landmarks='dlib',
-                    shape_normalization='max'):
+                    shape_normalization='max', scene_head=None):
     """Run ASD on one video and write predictions + timing rows.
 
     Args:
@@ -228,6 +228,7 @@ def run_asd_on_video(video_path,
         gate_mode:          How the gate combines score and speech probability.
         landmarks:          'dlib' or 'mesh' landmarks for the causal LipShape models (#139).
         shape_normalization: landmark normalisation of the causal landmark model (#139).
+        scene_head:         Optional scene head ``.keras`` file of ``train_scene_head`` (#139).
         time_range:         Optional ``(start_s, end_s)``: only frames in this range are
                             processed (e.g. AVA's annotated 15 minutes of a movie).
         groundtruth:        GT-box mode (#75): list of ``(timestamp, entity_id, (x1, y1, x2, y2))``
@@ -261,7 +262,7 @@ def run_asd_on_video(video_path,
                    av_window=av_window, audio_fallback=audio_fallback,
                    shape_passes=shape_passes, shape_start_box=shape_start_box,
                    audio_gate=audio_gate, gate_mode=gate_mode, landmarks=landmarks,
-                   shape_normalization=shape_normalization)
+                   shape_normalization=shape_normalization, scene_head=scene_head)
     if pipeline.needs_audio:
         with pipeline.timer.stage('audio_decode'):
             audio = load_audio(video_path) if use_audio else None

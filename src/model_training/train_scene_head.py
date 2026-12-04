@@ -25,6 +25,8 @@ from pathlib import Path
 import numpy as np
 
 from .finetune_causal_shape_ava import split_videos
+from asd4hri.models import scene_features
+
 from .score_landmarks_ava import load_video_tracks, predict_tracks, read_ground_truth
 
 
@@ -40,38 +42,6 @@ def state_model(model):
     import keras
     lstm = model.get_layer('lstm').output
     return keras.Model(model.inputs, keras.layers.Concatenate()([lstm, model.output]))
-
-
-def frame_features(states, video, frame):
-    """Per-row scene features: own state plus mean and max over the other faces of the frame.
-
-    Args:
-        states: ``(N, D)`` per-face states (last column: the per-face score).
-        video: ``(N,)`` video index of each row.
-        frame: ``(N,)`` frame of each row.
-
-    Returns:
-        numpy.ndarray: ``(N, 3 D + 1)`` float32: own state, mean and max of the others' states
-        (zeros without others) and ``log1p`` of the number of other faces.
-    """
-    order = np.lexsort((frame, video))
-    s = states[order].astype(np.float32)
-    key = video[order].astype(np.int64) * 10_000_000 + frame[order]
-    starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
-    sizes = np.diff(np.r_[starts, len(key)])
-    group = np.repeat(np.arange(len(starts)), sizes)
-    n = sizes[group][:, None].astype(np.float32)
-    total = np.add.reduceat(s, starts, axis=0)[group]
-    mean_others = np.where(n > 1, (total - s) / np.maximum(n - 1, 1), 0)
-    top = np.maximum.reduceat(s, starts, axis=0)[group]
-    is_top = s >= top
-    second = np.maximum.reduceat(np.where(is_top, -np.inf, s), starts, axis=0)[group]
-    max_others = np.where(is_top, second, top)
-    max_others = np.where((n > 1) & np.isfinite(max_others), max_others, 0)
-    out = np.concatenate([s, mean_others, max_others, np.log1p(n - 1)], axis=1)
-    result = np.empty_like(out)
-    result[order] = out
-    return result
 
 
 def video_states(model, files, audio_dir, normalization='max'):
@@ -107,19 +77,25 @@ def video_states(model, files, audio_dir, normalization='max'):
     return {k: (v if k == 'keys' else np.concatenate(v)) for k, v in parts.items()}
 
 
-def build_head(dims, hidden=64):
+def build_head(dims, hidden=64, mean=None, std=None):
     """The scene head MLP.
 
     Args:
-        dims: Input features (``frame_features``).
+        dims: Input features (``asd4hri.models.scene_features``).
         hidden: Units of the hidden layers.
+        mean: Feature means for the input normalisation (default 0).
+        std: Feature standard deviations (default 1).
 
     Returns:
-        keras.Model: ``(B, dims)`` -> speaking probability ``(B, 1)``.
+        keras.Model: ``(B, dims)`` -> speaking probability ``(B, 1)``; runs in the pipeline with
+        ``asd4hri.models.SceneHead``.
     """
     import keras
     from keras import layers
+    mean = np.zeros(dims, np.float32) if mean is None else mean
+    std = np.ones(dims, np.float32) if std is None else std
     x = inputs = keras.Input((dims,))
+    x = layers.Normalization(mean=mean, variance=np.square(std), name='scene_norm')(x)
     x = layers.Dense(hidden, activation='relu')(x)
     x = layers.Dropout(0.2)(x)
     x = layers.Dense(hidden, activation='relu')(x)
@@ -186,22 +162,21 @@ def main():
                 parts.append(part)
             data = {key: (sum((q[key] for q in parts), []) if key == 'keys'
                           else np.concatenate([q[key] for q in parts])) for key in parts[0]}
-        data['x'] = frame_features(data['states'], data['video'], data['frame'])
+        data['x'] = scene_features(data['states'], data['video'], data['frame'])
         return files, data
 
     train_files, train = load(args.train, args.fold_models)
     fit_files, held_files = split_videos(train_files)
     held = np.isin(train['video'], [train_files.index(f) for f in held_files])
     y = (train['label'] > 0).astype(np.float32)
-    head = build_head(train['x'].shape[1], args.hidden)
-    head.compile(loss='binary_crossentropy', optimizer=keras.optimizers.Adam(1e-3))
     mean, std = train['x'][~held].mean(0), train['x'][~held].std(0) + 1e-6
-    norm = lambda x: (x - mean) / std  # noqa: E731
+    head = build_head(train['x'].shape[1], args.hidden, mean, std)
+    head.compile(loss='binary_crossentropy', optimizer=keras.optimizers.Adam(1e-3))
     best, best_ap, history = None, -1.0, []
     for epoch in range(args.epochs):
-        head.fit(norm(train['x'][~held]), y[~held], batch_size=4096, epochs=1, verbose=0,
+        head.fit(train['x'][~held], y[~held], batch_size=4096, epochs=1, verbose=0,
                  shuffle=True)
-        ap = float(average_precision_score(y[held], head.predict(norm(train['x'][held]),
+        ap = float(average_precision_score(y[held], head.predict(train['x'][held],
                                                                   batch_size=65536, verbose=0)))
         history.append(ap)
         print(f'epoch {epoch + 1} held-out AP {ap:.4f}', flush=True)
@@ -213,7 +188,7 @@ def main():
     _, val = load(args.val)
     gt = read_ground_truth(Path(args.ava_dir) / 'annotations',
                            sorted({k[0] for k in val['keys']}))
-    scene = head.predict(norm(val['x']), batch_size=65536, verbose=0)[:, 0]
+    scene = head.predict(val['x'], batch_size=65536, verbose=0)[:, 0]
     result = {'held_out_ap_per_face': base_held, 'held_out_ap_scene': best_ap,
               'history': history, 'args': vars(args)}
     for name, s in (('per_face', val['states'][:, -1]), ('scene', scene)):
@@ -229,7 +204,6 @@ def main():
                 gt.assign(score=official_scores(gt, val['keys'], s) * speech))
     stem = Path(args.model).stem
     head.save(out_dir / f'{stem}_scene.keras')
-    np.savez(out_dir / f'{stem}_scene_norm.npz', mean=mean, std=std)
     (out_dir / f'{stem}_scene_report.json').write_text(json.dumps(result, indent=2))
     print(json.dumps({k: v for k, v in result.items() if k != 'history'}), flush=True)
 

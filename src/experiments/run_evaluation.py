@@ -127,6 +127,7 @@ def run_info(args):
             'gate_mode': getattr(args, 'gate_mode', 'product'),
             'landmarks': getattr(args, 'landmarks', 'dlib'),
             'shape_normalization': getattr(args, 'shape_normalization', 'max'),
+            'scene_head': getattr(args, 'scene_head', None),
             'host': platform.node(),
             'machine': platform.machine(), 'version': version, 'git_commit': commit,
             'started_at': datetime.now().isoformat(timespec='seconds')}
