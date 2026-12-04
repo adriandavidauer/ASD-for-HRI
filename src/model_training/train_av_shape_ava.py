@@ -298,7 +298,8 @@ def main():
                    help='how the audio enters the LSTM (buildCausalAVFeatureLSTM)')
     p.add_argument('--attn_units', type=int, default=32)
     p.add_argument('--heads', type=int, default=4)
-    p.add_argument('--window', type=int, default=10, help='cross-attention window in frames')
+    p.add_argument('--attn_span', type=int, default=10,
+                   help='frames of the other stream each frame attends to (cross-attention)')
     p.add_argument('--tag', default='', help='suffix of the output names (variant sweeps)')
     p.add_argument('--dev', action='append', default=[], metavar='NAME=LANDMARKS:AUDIO',
                    help='also report the per-frame AP of the best model on these landmark and '
@@ -333,7 +334,7 @@ def main():
     model = buildCausalAVFeatureLSTM(num_landmarks, FRAME_AUDIO_DIMS, args.audio_embed,
                                      audio_mean=train_audio.mean(0), audio_var=train_audio.var(0),
                                      fusion=args.fusion, attn_units=args.attn_units,
-                                     heads=args.heads, window=args.window)
+                                     heads=args.heads, span=args.attn_span)
     init_av_from_visual(model, visual)
     model.compile(loss='binary_crossentropy', optimizer=keras.optimizers.Adam(args.lr),
                   metrics=['accuracy'])
@@ -353,13 +354,25 @@ def main():
                                            mismatch_seed=mismatch_seed)
         return float(average_precision_score(labels, scores))
 
+    dev = {}
+    for spec in args.dev:
+        dev_name, dirs = spec.split('=', 1)
+        lm_dir, audio_dir = dirs.split(':', 1)
+        dev[dev_name], _ = load_av_tracks(sorted(Path(lm_dir).glob('*.npz')), args.feature_type,
+                                          audio_dir)
+
     class HeldOutAP(keras.callbacks.Callback):
-        """Logs ``val_ap`` and ``val_ap_mismatched`` after every epoch."""
+        """Logs ``val_ap``, ``val_ap_mismatched`` and ``dev_ap_<name>`` after every epoch.
+
+        The dev APs are only logged (to see how training on AVA transfers), never monitored.
+        """
 
         def on_epoch_end(self, epoch, logs=None):
-            """Add the held-out per-frame APs to the logs."""
+            """Add the held-out and dev per-frame APs to the logs."""
             logs['val_ap'] = held_out_ap()
             logs['val_ap_mismatched'] = held_out_ap(mismatch_seed=0)
+            for dev_name, tracks in dev.items():
+                logs[f'dev_ap_{dev_name}'] = held_out_ap(tracks=tracks)
 
     initial = held_out_ap()
     print(f'held-out AP at the start (= visual model): {initial:.4f}', flush=True)
@@ -385,12 +398,8 @@ def main():
         'held_out_ap_visual': initial, 'held_out_ap': held_out_ap(),
         'held_out_ap_mismatched_audio': held_out_ap(mismatch_seed=0), 'args': vars(args),
     }
-    for spec in args.dev:
-        dev_name, dirs = spec.split('=', 1)
-        lm_dir, audio_dir = dirs.split(':', 1)
-        dev_files = sorted(Path(lm_dir).glob('*.npz'))
-        dev_tracks, _ = load_av_tracks(dev_files, args.feature_type, audio_dir)
-        report[f'dev_ap_{dev_name}'] = held_out_ap(tracks=dev_tracks)
+    for dev_name, tracks in dev.items():
+        report[f'dev_ap_{dev_name}'] = held_out_ap(tracks=tracks)
     with open(out_dir / f'{name}_report.json', 'w') as f:
         json.dump(report, f, indent=2)
     print(json.dumps({k: v for k, v in report.items() if k != 'held_out_videos'}), flush=True)

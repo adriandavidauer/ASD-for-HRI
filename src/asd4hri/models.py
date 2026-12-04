@@ -108,26 +108,28 @@ def buildCausalFeatureLSTM(num_landmarks, lstm_dims=32, dense_dims=512, **kwargs
 
 
 @keras.saving.register_keras_serializable(package='asd4hri')
-class CausalWindowCrossAttention(keras.layers.Layer):
-    """Causal cross-attention over a short window of another stream (#139).
+class CausalCrossAttention(keras.layers.Layer):
+    """Causal cross-attention over the recent frames of another stream (#139).
 
-    Every frame *t* of the query stream attends to frames *t-window+1 .. t* of the key/value
+    Every frame *t* of the query stream attends to frames *t-span+1 .. t* of the key/value
     stream (multi-head, scaled dot product, plus a learned bias per head and offset in the
-    window). Frames before the start are masked. Costs O(window) per frame, so a whole track
-    needs no T x T matrix, and a stream needs only the last ``window`` key/value frames.
+    span). Frames before the start are masked. Costs O(span) per frame, so a whole track
+    needs no T x T matrix, and a stream needs only the last ``span`` key/value frames.
 
     Args:
         units: Size of the query, key, value and output projections.
         heads: Attention heads (``units`` must be divisible by it).
-        window: Frames of the key/value stream each frame sees, the current one included.
+        span: Frames of the key/value stream each frame sees, the current one included (the
+            attention span; not the pipeline's ``window_size``).
     """
 
-    def __init__(self, units=32, heads=4, window=10, **kwargs):
+    def __init__(self, units=32, heads=4, span=10, **kwargs):
         """Store the sizes."""
+        span = kwargs.pop('window', span)          # models saved before the rename
         super().__init__(**kwargs)
         if units % heads:
             raise ValueError(f'units {units} not divisible by heads {heads}')
-        self.units, self.heads, self.window = units, heads, window
+        self.units, self.heads, self.span = units, heads, span
 
     def build(self, input_shape):
         """Create the projections and the offset bias.
@@ -140,7 +142,7 @@ class CausalWindowCrossAttention(keras.layers.Layer):
         self.wk = self.add_weight(name='wk', shape=(dk, self.units))
         self.wv = self.add_weight(name='wv', shape=(dk, self.units))
         self.wo = self.add_weight(name='wo', shape=(self.units, self.units))
-        self.offset_bias = self.add_weight(name='offset_bias', shape=(self.heads, self.window),
+        self.offset_bias = self.add_weight(name='offset_bias', shape=(self.heads, self.span),
                                            initializer='zeros')
 
     def call(self, inputs):
@@ -154,12 +156,12 @@ class CausalWindowCrossAttention(keras.layers.Layer):
         """
         from keras import ops
         q, kv = inputs
-        w, h, dh = self.window, self.heads, self.units // self.heads
+        w, h, dh = self.span, self.heads, self.units // self.heads
         b, t = ops.shape(q)[0], ops.shape(q)[1]
         qh = ops.reshape(ops.matmul(q, self.wq), (b, t, h, dh))
         k = ops.pad(ops.matmul(kv, self.wk), [[0, 0], [w - 1, 0], [0, 0]])
         v = ops.pad(ops.matmul(kv, self.wv), [[0, 0], [w - 1, 0], [0, 0]])
-        # window position i is frame t - (w - 1) + i, the last one is frame t
+        # span position i is frame t - (w - 1) + i, the last one is frame t
         kw = ops.stack([k[:, i:i + t] for i in range(w)], axis=2)          # (B, T, W, units)
         vw = ops.stack([v[:, i:i + t] for i in range(w)], axis=2)
         kw = ops.reshape(kw, (b, t, w, h, dh))
@@ -180,7 +182,12 @@ class CausalWindowCrossAttention(keras.layers.Layer):
     def get_config(self):
         """Sizes for saving."""
         return {**super().get_config(), 'units': self.units, 'heads': self.heads,
-                'window': self.window}
+                'span': self.span}
+
+
+@keras.saving.register_keras_serializable(package='asd4hri')
+class CausalWindowCrossAttention(CausalCrossAttention):
+    """Old name of ``CausalCrossAttention``, so that models saved before the rename load."""
 
 
 FUSIONS = ('concat', 'xattn', 'xattn+concat')
@@ -188,7 +195,7 @@ FUSIONS = ('concat', 'xattn', 'xattn+concat')
 
 def buildCausalAVFeatureLSTM(num_landmarks, audio_dims=52, audio_embed=16, lstm_dims=32,
                              dense_dims=512, audio_mean=None, audio_var=None, fusion='concat',
-                             attn_units=32, heads=4, window=10):
+                             attn_units=32, heads=4, span=10):
     """Build the causal audio-visual landmark LSTM (#139).
 
     ``buildCausalFeatureLSTM`` with a second input: the audio features of each frame
@@ -196,9 +203,9 @@ def buildCausalAVFeatureLSTM(num_landmarks, audio_dims=52, audio_embed=16, lstm_
     first in the LSTM input, followed by the audio part, chosen by ``fusion``:
 
     * ``'concat'``: the audio embedded by a ReLU dense layer (``audio_embed`` units).
-    * ``'xattn'``: causal cross-attention both ways (``CausalWindowCrossAttention``): the
-      embedded visual frame attends to the last ``window`` audio frames, the embedded audio
-      frame to the last ``window`` visual frames of the same face.
+    * ``'xattn'``: causal cross-attention both ways (``CausalCrossAttention``): the
+      embedded visual frame attends to the last ``span`` audio frames, the embedded audio
+      frame to the last ``span`` visual frames of the same face.
     * ``'xattn+concat'``: both.
 
     Still causal and for any input length.
@@ -214,7 +221,7 @@ def buildCausalAVFeatureLSTM(num_landmarks, audio_dims=52, audio_embed=16, lstm_
         fusion: One of ``FUSIONS``.
         attn_units: Size of the visual/audio embeddings and the attention (cross-attention).
         heads: Attention heads.
-        window: Frames each stream sees of the other one.
+        span: Frames each stream sees of the other one.
 
     Returns:
         keras.Model: Inputs ``(batch, time, num_landmarks, 2)`` and ``(batch, time,
@@ -240,9 +247,9 @@ def buildCausalAVFeatureLSTM(num_landmarks, audio_dims=52, audio_embed=16, lstm_
     if 'xattn' in fusion:
         ve = layers.Dense(attn_units, activation='relu', name='visual_embed')(x)
         ae = layers.Dense(attn_units, activation='relu', name='audio_embed')(a)
-        parts.append(CausalWindowCrossAttention(attn_units, heads, window,
+        parts.append(CausalCrossAttention(attn_units, heads, span,
                                                 name='xattn_v2a')([ve, ae]))
-        parts.append(CausalWindowCrossAttention(attn_units, heads, window,
+        parts.append(CausalCrossAttention(attn_units, heads, span,
                                                 name='xattn_a2v')([ae, ve]))
     if 'concat' in fusion:
         parts.append(layers.Dense(audio_embed, activation='relu', name='audio_dense')(a))
@@ -335,7 +342,7 @@ class StreamingFeatureLSTM:
         if self.concat:
             self.wa, self.ba = model.get_layer('audio_dense').get_weights()
         if self.xattn:
-            # cross-attention: per entity the last `window` (visual, audio) embeddings
+            # cross-attention: per entity the last `span` (visual, audio) embeddings
             self.wve, self.bve = model.get_layer('visual_embed').get_weights()
             self.wae, self.bae = model.get_layer('audio_embed').get_weights()
             self.attn = {}
@@ -343,7 +350,7 @@ class StreamingFeatureLSTM:
                 layer = model.get_layer(name)
                 wq, wk, wv, wo, bias = (np.asarray(w, np.float32) for w in layer.get_weights())
                 self.attn[name] = (wq, wk, wv, wo, bias)
-                self.window, self.heads = layer.window, layer.heads
+                self.span, self.heads = layer.span, layer.heads
             self.history = {}
 
     def embed_audio(self, features):
@@ -365,12 +372,12 @@ class StreamingFeatureLSTM:
         return np.concatenate(parts).astype(np.float32)
 
     def _attend(self, name, query, keys):
-        """One ``CausalWindowCrossAttention`` step.
+        """One ``CausalCrossAttention`` step.
 
         Args:
             name: The layer.
             query: ``(units,)`` embedding of the current frame.
-            keys: ``(n, units)`` embeddings of the last ``n <= window`` frames, oldest first.
+            keys: ``(n, units)`` embeddings of the last ``n <= span`` frames, oldest first.
 
         Returns:
             numpy.ndarray: ``(units,)``.
@@ -383,7 +390,7 @@ class StreamingFeatureLSTM:
         q = (query @ wq).reshape(h, dh)
         k = (keys @ wk).reshape(n, h, dh)
         v = (keys @ wv).reshape(n, h, dh)
-        logits = np.einsum('hd,nhd->hn', q, k) / np.sqrt(dh) + bias[:, self.window - n:]
+        logits = np.einsum('hd,nhd->hn', q, k) / np.sqrt(dh) + bias[:, self.span - n:]
         att = np.exp(logits - logits.max(axis=1, keepdims=True))
         att /= att.sum(axis=1, keepdims=True)
         return np.einsum('hn,nhd->hd', att, v).reshape(-1) @ wo
@@ -422,7 +429,7 @@ class StreamingFeatureLSTM:
                 for k, key in enumerate(ids):
                     hist = self.history.setdefault(key, [])
                     hist.append((ve[k], ae))
-                    del hist[:-self.window]
+                    del hist[:-self.span]
                     v2a.append(self._attend('xattn_v2a', ve[k], np.stack([e[1] for e in hist])))
                     a2v.append(self._attend('xattn_a2v', ae, np.stack([e[0] for e in hist])))
                 parts += [np.stack(v2a), np.stack(a2v)]

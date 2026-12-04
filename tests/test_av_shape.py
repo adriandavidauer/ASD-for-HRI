@@ -68,7 +68,7 @@ def _av_model(seed=0, perturb=0.0, fusion='concat'):
     av = buildCausalAVFeatureLSTM(20, audio_embed=4, lstm_dims=8, dense_dims=16,
                                   audio_mean=rng.normal(size=FRAME_AUDIO_DIMS).astype('f4'),
                                   audio_var=rng.uniform(0.5, 2, FRAME_AUDIO_DIMS).astype('f4'),
-                                  fusion=fusion, attn_units=8, heads=2, window=4)
+                                  fusion=fusion, attn_units=8, heads=2, span=4)
     init_av_from_visual(av, visual)
     if 'xattn' in fusion:
         for name in ('xattn_v2a', 'xattn_a2v'):
@@ -97,7 +97,7 @@ def test_av_model_starts_as_the_visual_model(fusion):
 def test_streaming_av_model_equals_keras_on_whole_sequences(fusion):
     """One numpy step per frame, the audio embedded once per frame, gives the Keras outputs.
 
-    With cross-attention the 15 frames are longer than the window of 4, so the window slides.
+    With cross-attention the 15 frames are longer than the attention span of 4, so the span slides.
     """
     av, _ = _av_model(perturb=0.3, fusion=fusion)
     rng = np.random.default_rng(2)
