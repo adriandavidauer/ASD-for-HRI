@@ -1,0 +1,80 @@
+# syntax=docker/dockerfile:1.7
+# ── asd4hri ROS 2 node in a container (#143) ─────────────────────────────────────────────────
+#
+# ROS 2 Jazzy + asd4hri + the node asd4hri_ros (ros/asd4hri_ros), with the default models baked
+# in, so a robot needs nothing but Docker. Multi-arch: linux/amd64 and linux/arm64 (Raspberry Pi
+# 4/5 with a 64-bit OS). TensorFlow runs on the CPU.
+#
+#   docker build -f docker/Dockerfile.ros -t asd4hri-ros .
+#   docker compose -f docker/compose.ros.yml up        # camera + microphone + node
+#
+# Or only the node, for topics published by other containers or hosts (same ROS_DOMAIN_ID):
+#   docker run --rm --network host --ipc host asd4hri-ros \
+#       ros2 launch asd4hri_ros asd4hri.launch.py image:=/camera/image_raw audio:=/audio
+#
+# The node and all ROS tools run with the image's Python 3.12. asd4hri and its pip dependencies
+# live in a venv (/opt/venv) that is put on PYTHONPATH by the entrypoint, so they never replace
+# the Debian packages ROS relies on; numpy is pinned to the system's version.
+
+ARG ROS_DISTRO=jazzy
+FROM ros:${ROS_DISTRO}-ros-base
+ARG ROS_DISTRO
+
+LABEL org.opencontainers.image.title="asd4hri-ros" \
+      org.opencontainers.image.description="ROS 2 node for active speaker detection (asd4hri)" \
+      org.opencontainers.image.source="https://github.com/adriandavidauer/ASD-for-HRI"
+
+# ROS: messages of the node, camera and microphone drivers for compose.ros.yml.
+# Build tools and OpenBLAS: dlib is compiled from source. git: pip installs pypaz from GitHub.
+# libgl1/libglib2.0-0: OpenCV. GStreamer plugins: audio_capture reads ALSA or PulseAudio.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ros-${ROS_DISTRO}-vision-msgs ros-${ROS_DISTRO}-audio-common-msgs \
+        ros-${ROS_DISTRO}-audio-capture ros-${ROS_DISTRO}-v4l2-camera \
+        python3-venv python3-pip git build-essential cmake libopenblas-dev \
+        libgl1 libglib2.0-0 gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+        gstreamer1.0-alsa gstreamer1.0-pulseaudio \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV PIP_ROOT_USER_ACTION=ignore \
+    PYTHONUNBUFFERED=1 \
+    ASD4HRI_MODELS=/opt/asd4hri/models \
+    KERAS_HOME=/opt/keras \
+    TF_CPP_MIN_LOG_LEVEL=2
+
+# asd4hri: dependencies first (cached unless pyproject.toml changes). The version comes from the
+# git tags (setuptools-scm), which the build context does not have: pass it as a build argument.
+ARG ASD4HRI_VERSION=0.0.0
+WORKDIR /src
+RUN python3 -m venv /opt/venv \
+    && echo "numpy==$(python3 -c 'import numpy; print(numpy.__version__)')" > /opt/venv/constraints.txt
+ENV PIP_CONSTRAINT=/opt/venv/constraints.txt
+COPY pyproject.toml README.md ./
+RUN --mount=type=cache,target=/root/.cache/pip \
+    mkdir -p src/asd4hri && touch src/asd4hri/__init__.py \
+    && SETUPTOOLS_SCM_PRETEND_VERSION=${ASD4HRI_VERSION} /opt/venv/bin/pip install . \
+    && /opt/venv/bin/pip uninstall -y asd4hri
+COPY src/asd4hri src/asd4hri
+RUN SETUPTOOLS_SCM_PRETEND_VERSION=${ASD4HRI_VERSION} /opt/venv/bin/pip install --no-deps --no-cache-dir . \
+    && rm -rf /src
+
+# Models of the default configuration (config/params.yaml), so the container starts offline.
+ARG MODELS="LipShapeCausal_ava YuNet"
+RUN /opt/venv/bin/asd4hri-download ${MODELS} \
+    && /opt/venv/bin/python -c "from asd4hri.av import fetch; from asd4hri.vad import SILERO; fetch(SILERO)" \
+    && chmod -R a+rX /opt/asd4hri /opt/keras
+
+# The ROS package.
+WORKDIR /opt/ros_ws
+COPY ros/asd4hri_ros src/asd4hri_ros
+RUN . /opt/ros/${ROS_DISTRO}/setup.sh \
+    && colcon build --packages-select asd4hri_ros \
+    && rm -rf build log
+
+COPY docker/ros_entrypoint.sh /asd4hri_entrypoint.sh
+# Smoke test: the pipeline of the default parameters builds offline.
+RUN /asd4hri_entrypoint.sh python3 -c "from asd4hri.asd import ASD; \
+ASD(architecture='LipShapeCausal_ava', audio_gate='silero', profile=False); \
+import asd4hri_ros.node"
+
+ENTRYPOINT ["/asd4hri_entrypoint.sh"]
+CMD ["ros2", "launch", "asd4hri_ros", "asd4hri.launch.py"]
