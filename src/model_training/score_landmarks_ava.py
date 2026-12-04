@@ -142,7 +142,8 @@ def vad_speech(video_path, timestamps, cache):
     return speech
 
 
-def score_model(model, feature_type, files, audio_dir, gt, speech=None, normalization='max'):
+def score_model(model, feature_type, files, audio_dir, gt, speech=None, normalization='max',
+                dump=None):
     """Official mAP of one model on the given videos.
 
     Args:
@@ -153,6 +154,7 @@ def score_model(model, feature_type, files, audio_dir, gt, speech=None, normaliz
         gt: From ``read_ground_truth``.
         speech: Per GT row speech probability (``vad_speech``), or None.
         normalization: See ``asd4hri.models.shape_features``.
+        dump: ``.csv.gz`` file for the GT rows with ``score`` (and ``speech``), or None.
 
     Returns:
         dict: ``map`` (official), ``coverage`` (GT rows with a score), ``per_frame_ap`` and,
@@ -179,6 +181,9 @@ def score_model(model, feature_type, files, audio_dir, gt, speech=None, normaliz
               'per_frame_ap': float(average_precision_score(positive, gt['score']))}
     if speech is not None:
         result['map_gated'] = official_map(gt.assign(score=gt['score'] * speech))
+    if dump is not None:
+        out = gt.assign(speech=speech) if speech is not None else gt
+        out.to_csv(dump, index=False)
     return result
 
 
@@ -194,6 +199,7 @@ def main():
     p.add_argument('--normalization', default='max',
                    help='landmark normalisation of all models (asd4hri.models.shape_features)')
     p.add_argument('--vad_dir', help='also score with the Silero audio gate; VAD cache folder')
+    p.add_argument('--dump_dir', help='save the scored GT rows of each model (<model>.csv.gz)')
     p.add_argument('--workers', type=int, default=8)
     args = p.parse_args()
 
@@ -223,8 +229,12 @@ def main():
         else:
             model, _ = load_vvad_classifier(name)
         feature_type = 'LipShape' if model.inputs[0].shape[-2] == 20 else 'FaceShape'
+        dump = None
+        if args.dump_dir:
+            Path(args.dump_dir).mkdir(parents=True, exist_ok=True)
+            dump = Path(args.dump_dir) / f'{Path(name).stem}.csv.gz'
         results[name] = score_model(model, feature_type, files, args.audio_dir, gt, speech,
-                                    args.normalization)
+                                    args.normalization, dump)
         print(json.dumps({Path(name).stem: results[name]}), flush=True)
     if args.out:
         Path(args.out).write_text(json.dumps(results, indent=2))
