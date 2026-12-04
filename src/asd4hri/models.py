@@ -6,6 +6,8 @@
 
 # 3rd party imports
 
+import keras
+import numpy as np
 from keras.models import load_model, Sequential
 from keras.layers import Dense, Input, LSTM, TimeDistributed, BatchNormalization, Flatten
 
@@ -105,14 +107,101 @@ def buildCausalFeatureLSTM(num_landmarks, lstm_dims=32, dense_dims=512, **kwargs
     return model
 
 
+@keras.saving.register_keras_serializable(package='asd4hri')
+class CausalWindowCrossAttention(keras.layers.Layer):
+    """Causal cross-attention over a short window of another stream (#139).
+
+    Every frame *t* of the query stream attends to frames *t-window+1 .. t* of the key/value
+    stream (multi-head, scaled dot product, plus a learned bias per head and offset in the
+    window). Frames before the start are masked. Costs O(window) per frame, so a whole track
+    needs no T x T matrix, and a stream needs only the last ``window`` key/value frames.
+
+    Args:
+        units: Size of the query, key, value and output projections.
+        heads: Attention heads (``units`` must be divisible by it).
+        window: Frames of the key/value stream each frame sees, the current one included.
+    """
+
+    def __init__(self, units=32, heads=4, window=10, **kwargs):
+        """Store the sizes."""
+        super().__init__(**kwargs)
+        if units % heads:
+            raise ValueError(f'units {units} not divisible by heads {heads}')
+        self.units, self.heads, self.window = units, heads, window
+
+    def build(self, input_shape):
+        """Create the projections and the offset bias.
+
+        Args:
+            input_shape: ``[query_shape, kv_shape]``.
+        """
+        dq, dk = input_shape[0][-1], input_shape[1][-1]
+        self.wq = self.add_weight(name='wq', shape=(dq, self.units))
+        self.wk = self.add_weight(name='wk', shape=(dk, self.units))
+        self.wv = self.add_weight(name='wv', shape=(dk, self.units))
+        self.wo = self.add_weight(name='wo', shape=(self.units, self.units))
+        self.offset_bias = self.add_weight(name='offset_bias', shape=(self.heads, self.window),
+                                           initializer='zeros')
+
+    def call(self, inputs):
+        """Attend.
+
+        Args:
+            inputs: ``[query (B, T, dq), kv (B, T, dk)]``.
+
+        Returns:
+            Tensor ``(B, T, units)``.
+        """
+        from keras import ops
+        q, kv = inputs
+        w, h, dh = self.window, self.heads, self.units // self.heads
+        b, t = ops.shape(q)[0], ops.shape(q)[1]
+        qh = ops.reshape(ops.matmul(q, self.wq), (b, t, h, dh))
+        k = ops.pad(ops.matmul(kv, self.wk), [[0, 0], [w - 1, 0], [0, 0]])
+        v = ops.pad(ops.matmul(kv, self.wv), [[0, 0], [w - 1, 0], [0, 0]])
+        # window position i is frame t - (w - 1) + i, the last one is frame t
+        kw = ops.stack([k[:, i:i + t] for i in range(w)], axis=2)          # (B, T, W, units)
+        vw = ops.stack([v[:, i:i + t] for i in range(w)], axis=2)
+        kw = ops.reshape(kw, (b, t, w, h, dh))
+        vw = ops.reshape(vw, (b, t, w, h, dh))
+        logits = ops.einsum('bthd,btwhd->bthw', qh, kw) / float(np.sqrt(dh))
+        logits = logits + self.offset_bias[None, None]                   # (B, T, H, W)
+        frame = ops.arange(t)[:, None] + ops.arange(w)[None, :] - (w - 1)   # (T, W)
+        valid = ops.cast(frame >= 0, logits.dtype)[None, :, None, :]
+        logits = logits * valid + (1.0 - valid) * -1e9
+        att = ops.softmax(logits, axis=-1)
+        out = ops.einsum('bthw,btwhd->bthd', att, vw)
+        return ops.matmul(ops.reshape(out, (b, t, self.units)), self.wo)
+
+    def compute_output_shape(self, input_shape):
+        """``(B, T, units)``."""
+        return tuple(input_shape[0][:-1]) + (self.units,)
+
+    def get_config(self):
+        """Sizes for saving."""
+        return {**super().get_config(), 'units': self.units, 'heads': self.heads,
+                'window': self.window}
+
+
+FUSIONS = ('concat', 'xattn', 'xattn+concat')
+
+
 def buildCausalAVFeatureLSTM(num_landmarks, audio_dims=52, audio_embed=16, lstm_dims=32,
-                             dense_dims=512, audio_mean=None, audio_var=None):
+                             dense_dims=512, audio_mean=None, audio_var=None, fusion='concat',
+                             attn_units=32, heads=4, window=10):
     """Build the causal audio-visual landmark LSTM (#139).
 
     ``buildCausalFeatureLSTM`` with a second input: the audio features of each frame
-    (``asd4hri.av.frame_audio_features``), normalised with fixed statistics, embedded by a ReLU
-    dense layer and concatenated with the frame's landmarks before the LSTM. Still causal and
-    for any input length.
+    (``asd4hri.av.frame_audio_features``), normalised with fixed statistics. The landmarks come
+    first in the LSTM input, followed by the audio part, chosen by ``fusion``:
+
+    * ``'concat'``: the audio embedded by a ReLU dense layer (``audio_embed`` units).
+    * ``'xattn'``: causal cross-attention both ways (``CausalWindowCrossAttention``): the
+      embedded visual frame attends to the last ``window`` audio frames, the embedded audio
+      frame to the last ``window`` visual frames of the same face.
+    * ``'xattn+concat'``: both.
+
+    Still causal and for any input length.
 
     Args:
         num_landmarks: Number of landmarks per frame (20 for lips, 68 for the whole face).
@@ -122,24 +211,42 @@ def buildCausalAVFeatureLSTM(num_landmarks, audio_dims=52, audio_embed=16, lstm_
         dense_dims: Number of units of the ReLU dense layer.
         audio_mean: Per-feature mean of the training audio, or None for 0.
         audio_var: Per-feature variance of the training audio, or None for 1.
+        fusion: One of ``FUSIONS``.
+        attn_units: Size of the visual/audio embeddings and the attention (cross-attention).
+        heads: Attention heads.
+        window: Frames each stream sees of the other one.
 
     Returns:
         keras.Model: Inputs ``(batch, time, num_landmarks, 2)`` and ``(batch, time,
         audio_dims)``, output ``(batch, time, 1)`` speaking probabilities. Compiled with Adam
         and binary cross-entropy.
+
+    Raises:
+        ValueError: If ``fusion`` is unknown.
     """
     import keras
     import numpy as np
     from keras import layers
 
+    if fusion not in FUSIONS:
+        raise ValueError(f'fusion must be one of {FUSIONS}, not {fusion!r}')
     mean = np.zeros(audio_dims, np.float32) if audio_mean is None else audio_mean
     var = np.ones(audio_dims, np.float32) if audio_var is None else audio_var
     landmarks = keras.Input(shape=(None, num_landmarks, 2), name='landmarks')
     audio = keras.Input(shape=(None, audio_dims), name='audio')
     x = layers.Reshape((-1, num_landmarks * 2))(landmarks)
     a = layers.Normalization(mean=mean, variance=var, name='audio_norm')(audio)
-    a = layers.Dense(audio_embed, activation='relu', name='audio_dense')(a)
-    x = layers.Concatenate(name='fuse')([x, a])
+    parts = [x]
+    if 'xattn' in fusion:
+        ve = layers.Dense(attn_units, activation='relu', name='visual_embed')(x)
+        ae = layers.Dense(attn_units, activation='relu', name='audio_embed')(a)
+        parts.append(CausalWindowCrossAttention(attn_units, heads, window,
+                                                name='xattn_v2a')([ve, ae]))
+        parts.append(CausalWindowCrossAttention(attn_units, heads, window,
+                                                name='xattn_a2v')([ae, ve]))
+    if 'concat' in fusion:
+        parts.append(layers.Dense(audio_embed, activation='relu', name='audio_dense')(a))
+    x = layers.Concatenate(name='fuse')(parts)
     x = layers.LSTM(lstm_dims, return_sequences=True, name='lstm')(x)
     x = layers.BatchNormalization(name='bn')(x)
     x = layers.Dense(dense_dims, activation='relu', name='dense')(x)
@@ -216,13 +323,28 @@ class StreamingFeatureLSTM:
         self.w2, self.b2 = model.get_layer('out').get_weights()
         self.states = {}
         # audio-visual model (#139): the audio embedding of the frame, shared by all faces
-        self.audio = 'audio_dense' in [layer.name for layer in model.layers]
+        names = [layer.name for layer in model.layers]
+        self.concat = 'audio_dense' in names
+        self.xattn = 'xattn_v2a' in names
+        self.audio = self.concat or self.xattn
         if self.audio:
             norm = model.get_layer('audio_norm')
             mean = np.asarray(norm.mean, np.float32).reshape(-1)
             std = np.sqrt(np.asarray(norm.variance, np.float32).reshape(-1))
             self.audio_mean, self.audio_std = mean, np.maximum(std, 1e-7)
+        if self.concat:
             self.wa, self.ba = model.get_layer('audio_dense').get_weights()
+        if self.xattn:
+            # cross-attention: per entity the last `window` (visual, audio) embeddings
+            self.wve, self.bve = model.get_layer('visual_embed').get_weights()
+            self.wae, self.bae = model.get_layer('audio_embed').get_weights()
+            self.attn = {}
+            for name in ('xattn_v2a', 'xattn_a2v'):
+                layer = model.get_layer(name)
+                wq, wk, wv, wo, bias = (np.asarray(w, np.float32) for w in layer.get_weights())
+                self.attn[name] = (wq, wk, wv, wo, bias)
+                self.window, self.heads = layer.window, layer.heads
+            self.history = {}
 
     def embed_audio(self, features):
         """Audio embedding of one frame, computed once and shared by all its faces.
@@ -235,7 +357,36 @@ class StreamingFeatureLSTM:
         """
         import numpy as np
         x = (np.asarray(features, np.float32) - self.audio_mean) / self.audio_std
-        return np.maximum(0.0, x @ self.wa + self.ba).astype(np.float32)
+        parts = []
+        if self.xattn:
+            parts.append(np.maximum(0.0, x @ self.wae + self.bae))
+        if self.concat:
+            parts.append(np.maximum(0.0, x @ self.wa + self.ba))
+        return np.concatenate(parts).astype(np.float32)
+
+    def _attend(self, name, query, keys):
+        """One ``CausalWindowCrossAttention`` step.
+
+        Args:
+            name: The layer.
+            query: ``(units,)`` embedding of the current frame.
+            keys: ``(n, units)`` embeddings of the last ``n <= window`` frames, oldest first.
+
+        Returns:
+            numpy.ndarray: ``(units,)``.
+        """
+        import numpy as np
+        wq, wk, wv, wo, bias = self.attn[name]
+        h = self.heads
+        dh = wq.shape[1] // h
+        n = len(keys)
+        q = (query @ wq).reshape(h, dh)
+        k = (keys @ wk).reshape(n, h, dh)
+        v = (keys @ wv).reshape(n, h, dh)
+        logits = np.einsum('hd,nhd->hn', q, k) / np.sqrt(dh) + bias[:, self.window - n:]
+        att = np.exp(logits - logits.max(axis=1, keepdims=True))
+        att /= att.sum(axis=1, keepdims=True)
+        return np.einsum('hn,nhd->hd', att, v).reshape(-1) @ wo
 
     @staticmethod
     def _sigmoid(x):
@@ -262,7 +413,23 @@ class StreamingFeatureLSTM:
         if self.audio:
             if audio is None:
                 raise ValueError('the audio-visual landmark model needs the audio embedding')
-            x = np.concatenate([x, np.broadcast_to(audio, (len(ids), len(audio)))], axis=1)
+            parts = [x]
+            if self.xattn:
+                units = self.wae.shape[1]
+                ae = audio[:units]
+                ve = np.maximum(0.0, x @ self.wve + self.bve)
+                v2a, a2v = [], []
+                for k, key in enumerate(ids):
+                    hist = self.history.setdefault(key, [])
+                    hist.append((ve[k], ae))
+                    del hist[:-self.window]
+                    v2a.append(self._attend('xattn_v2a', ve[k], np.stack([e[1] for e in hist])))
+                    a2v.append(self._attend('xattn_a2v', ae, np.stack([e[0] for e in hist])))
+                parts += [np.stack(v2a), np.stack(a2v)]
+                audio = audio[units:]
+            if self.concat:
+                parts.append(np.broadcast_to(audio, (len(ids), len(audio))))
+            x = np.concatenate(parts, axis=1).astype(np.float32)
         u = self.units
         h = np.stack([self.states.get(i, (np.zeros(u, np.float32),) * 2)[0] for i in ids])
         c = np.stack([self.states.get(i, (np.zeros(u, np.float32),) * 2)[1] for i in ids])
@@ -280,7 +447,11 @@ class StreamingFeatureLSTM:
         """Drop the state of the given entities (e.g. faces that left the frame)."""
         for key in ids:
             self.states.pop(key, None)
+            if self.xattn:
+                self.history.pop(key, None)
 
     def reset(self):
         """Drop all states."""
         self.states = {}
+        if self.xattn:
+            self.history = {}

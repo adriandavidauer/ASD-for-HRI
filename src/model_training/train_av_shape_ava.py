@@ -294,6 +294,15 @@ def main():
     p.add_argument('--same_video', type=float, default=0.75,
                    help='share of mismatched audio from the same recording')
     p.add_argument('--audio_embed', type=int, default=16)
+    p.add_argument('--fusion', choices=['concat', 'xattn', 'xattn+concat'], default='concat',
+                   help='how the audio enters the LSTM (buildCausalAVFeatureLSTM)')
+    p.add_argument('--attn_units', type=int, default=32)
+    p.add_argument('--heads', type=int, default=4)
+    p.add_argument('--window', type=int, default=10, help='cross-attention window in frames')
+    p.add_argument('--tag', default='', help='suffix of the output names (variant sweeps)')
+    p.add_argument('--dev', action='append', default=[], metavar='NAME=LANDMARKS:AUDIO',
+                   help='also report the per-frame AP of the best model on these landmark and '
+                        'cached-audio folders (not used for model selection); repeatable')
     p.add_argument('--workers', type=int, default=8)
     p.add_argument('-s', '--seed', type=int, default=42)
     args = p.parse_args()
@@ -310,7 +319,7 @@ def main():
     keras.utils.set_random_seed(args.seed)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    name = f'{args.feature_type}AV_ava'
+    name = f'{args.feature_type}AV_ava' + (f'_{args.tag}' if args.tag else '')
     train_files, val_files = split_videos(files)
     train, train_videos = load_av_tracks(train_files, args.feature_type, args.audio_dir)
     val, _ = load_av_tracks(val_files, args.feature_type, args.audio_dir)
@@ -322,22 +331,26 @@ def main():
     train_audio = np.concatenate([t[1] for t in train])
     visual, _ = load_vvad_classifier(f'{args.feature_type}Causal_ava')
     model = buildCausalAVFeatureLSTM(num_landmarks, FRAME_AUDIO_DIMS, args.audio_embed,
-                                     audio_mean=train_audio.mean(0), audio_var=train_audio.var(0))
+                                     audio_mean=train_audio.mean(0), audio_var=train_audio.var(0),
+                                     fusion=args.fusion, attn_units=args.attn_units,
+                                     heads=args.heads, window=args.window)
     init_av_from_visual(model, visual)
     model.compile(loss='binary_crossentropy', optimizer=keras.optimizers.Adam(args.lr),
                   metrics=['accuracy'])
     best_path = out_dir / f'{name}.keras'
 
-    def held_out_ap(mismatch_seed=None):
+    def held_out_ap(mismatch_seed=None, tracks=None):
         """Per-frame average precision on the held-out tracks.
 
         Args:
             mismatch_seed: Mismatched audio (see ``predict_av_tracks``).
+            tracks: Other tracks than the held-out ones.
 
         Returns:
             float: The AP.
         """
-        scores, labels = predict_av_tracks(model, val, mismatch_seed=mismatch_seed)
+        scores, labels = predict_av_tracks(model, val if tracks is None else tracks,
+                                           mismatch_seed=mismatch_seed)
         return float(average_precision_score(labels, scores))
 
     class HeldOutAP(keras.callbacks.Callback):
@@ -372,6 +385,12 @@ def main():
         'held_out_ap_visual': initial, 'held_out_ap': held_out_ap(),
         'held_out_ap_mismatched_audio': held_out_ap(mismatch_seed=0), 'args': vars(args),
     }
+    for spec in args.dev:
+        dev_name, dirs = spec.split('=', 1)
+        lm_dir, audio_dir = dirs.split(':', 1)
+        dev_files = sorted(Path(lm_dir).glob('*.npz'))
+        dev_tracks, _ = load_av_tracks(dev_files, args.feature_type, audio_dir)
+        report[f'dev_ap_{dev_name}'] = held_out_ap(tracks=dev_tracks)
     with open(out_dir / f'{name}_report.json', 'w') as f:
         json.dump(report, f, indent=2)
     print(json.dumps({k: v for k, v in report.items() if k != 'held_out_videos'}), flush=True)
