@@ -147,6 +147,48 @@ def canonical_face(models_dir=None):
     return vertices * np.array([1, -1, -1], np.float32)
 
 
+def _similarity(m, canonical):
+    """Per-frame similarity transform from meshes to the canonical face (Kabsch).
+
+    Args:
+        m: ``(N, 478, 3)`` float64 meshes.
+        canonical: From ``canonical_face``.
+
+    Returns:
+        tuple: ``(mean (N, 1, 3), rotation (N, 3, 3), scale (N,))``; the aligned mesh is
+        ``(m - mean) @ rotation * scale``.
+    """
+    target = np.asarray(canonical, np.float64)[FRONTAL_ANCHORS]
+    target = target - target.mean(0)
+    src = m[:, FRONTAL_ANCHORS]
+    src_mean = src.mean(1, keepdims=True)
+    src = src - src_mean
+    u, sv, vt = np.linalg.svd(np.einsum('npi,pj->nij', src, target))
+    d = np.sign(np.linalg.det(u @ vt))
+    flip = np.ones((len(m), 3))
+    flip[:, 2] = d
+    rot = u @ (flip[:, :, None] * vt)
+    scale = (sv * flip).sum(1) / (src ** 2).sum((1, 2))
+    return src_mean, rot, scale
+
+
+def head_pose(mesh, canonical):
+    """Head pose and face size per frame, as two extra 2-D "points" for the shape models.
+
+    Args:
+        mesh: ``(N, 478, 3)`` meshes (image pixels).
+        canonical: From ``canonical_face``.
+
+    Returns:
+        numpy.ndarray: ``(N, 2, 2)`` float32: ``[[yaw, pitch], [roll, log face scale]]``, the
+        angles as sines from the rotation to the canonical face, the scale as log pixels per
+        canonical cm minus 2.
+    """
+    _, rot, scale = _similarity(np.asarray(mesh, np.float64), canonical)
+    out = np.stack([rot[:, 0, 2], rot[:, 2, 1], rot[:, 1, 0], -np.log(scale) - 2.0], axis=1)
+    return out.reshape(-1, 2, 2).astype(np.float32)
+
+
 def frontalize(mesh, canonical):
     """Remove the head pose: align every mesh to the canonical face (rotation, scale, shift).
 
@@ -162,17 +204,7 @@ def frontalize(mesh, canonical):
     """
     single = np.ndim(mesh) == 2
     m = np.asarray(mesh, np.float64)[None] if single else np.asarray(mesh, np.float64)
-    target = np.asarray(canonical, np.float64)[FRONTAL_ANCHORS]
-    target = target - target.mean(0)
-    src = m[:, FRONTAL_ANCHORS]
-    src_mean = src.mean(1, keepdims=True)
-    src = src - src_mean
-    u, sv, vt = np.linalg.svd(np.einsum('npi,pj->nij', src, target))
-    d = np.sign(np.linalg.det(u @ vt))
-    flip = np.ones((len(m), 3))
-    flip[:, 2] = d
-    rot = u @ (flip[:, :, None] * vt)                       # (N, 3, 3): src -> target
-    scale = (sv * flip).sum(1) / (src ** 2).sum((1, 2))
+    src_mean, rot, scale = _similarity(m, canonical)
     out = np.einsum('npi,nij->npj', m - src_mean, rot) * scale[:, None, None]
     out = out.astype(np.float32)
     return out[0] if single else out
@@ -185,16 +217,23 @@ def mesh_features(mesh, points='lips20', normalization='frontal', canonical=None
         mesh: ``(N, 478, 3)`` meshes (``MeshLipTracker.full``).
         points: Key of ``MESH_POINT_SETS``.
         normalization: 'frontal' (x, y after ``frontalize``, centred on the lips), 'frontal3d'
-            (x, y, z) or one of ``asd4hri.models.NORMALIZATIONS`` on the image x, y.
+            (x, y, z) or one of ``asd4hri.models.NORMALIZATIONS`` on the image x, y. A suffix
+            '+pose' appends ``head_pose`` as two extra points (2-D normalisations only).
         canonical: From ``canonical_face``; None to load it.
 
     Returns:
-        numpy.ndarray: ``(N, len(points), 2 or 3)`` float32.
+        numpy.ndarray: ``(N, len(points) (+ 2 with '+pose'), 2 or 3)`` float32.
 
     Raises:
         ValueError: For an unknown point set or normalisation.
     """
     from .models import NORMALIZATIONS, shape_features
+    if normalization.endswith('+pose'):
+        canonical = canonical_face() if canonical is None else canonical
+        x = mesh_features(mesh, points, normalization[:-5], canonical)
+        if x.shape[-1] != 2:
+            raise ValueError("'+pose' needs a 2-D normalisation")
+        return np.concatenate([x, head_pose(mesh, canonical)], axis=1)
     if points not in MESH_POINT_SETS:
         raise ValueError(f'points must be one of {list(MESH_POINT_SETS)}, not {points!r}')
     idx = MESH_POINT_SETS[points]

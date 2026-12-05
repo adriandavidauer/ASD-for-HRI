@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from asd4hri.mesh import (FRONTAL_ANCHORS, MESH_LIPS, MESH_POINT_SETS, canonical_face,
-                          frontalize, mesh_features)
+                          frontalize, head_pose, mesh_features)
 from src.model_training.finetune_causal_shape_ava import npz_features
 
 
@@ -68,3 +68,21 @@ def test_mesh_features_shapes_and_centre(canonical):
         mesh_features(mesh, 'lips40', 'roll')
     with pytest.raises(ValueError):
         npz_features({'landmarks': mesh[:, MESH_LIPS, :2]}, 'LipShape', 'frontal')
+
+
+def test_head_pose(canonical):
+    """Yaw, pitch and roll as sines, the face scale as log pixels per cm; '+pose' appends them."""
+    posed = np.stack([canonical @ rotation(0.3, 0, 0).T * 20 + 50,
+                      canonical @ rotation(0, -0.2, 0).T * 5,
+                      canonical @ rotation(0, 0, 0.4).T * 10])
+    pose = head_pose(posed, canonical[:468])
+    assert pose.shape == (3, 2, 2)
+    np.testing.assert_allclose(pose[0, 0, 0], np.sin(0.3), atol=1e-4)
+    np.testing.assert_allclose(pose[1, 0, 1], np.sin(-0.2), atol=1e-4)
+    np.testing.assert_allclose(pose[2, 1, 0], np.sin(0.4), atol=1e-4)
+    np.testing.assert_allclose(pose[:, 1, 1], np.log([20, 5, 10]) - 2, atol=1e-4)
+    x = mesh_features(posed, 'lips20', 'max+pose', canonical[:468])
+    assert x.shape == (3, 22, 2)
+    np.testing.assert_allclose(x[:, 20:], pose, atol=1e-6)
+    with pytest.raises(ValueError):
+        mesh_features(posed, 'lips20', 'frontal3d+pose', canonical[:468])
