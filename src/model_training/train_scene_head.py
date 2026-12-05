@@ -51,7 +51,7 @@ def video_states(model, files, audio_dir, normalization='max'):
         model: From ``state_model``.
         files: Landmark ``.npz`` files.
         audio_dir: Cached audio features.
-        normalization: See ``asd4hri.models.shape_features``.
+        normalization: See ``finetune_causal_shape_ava.npz_features``.
 
     Returns:
         dict: ``states (N, D)``, ``video (N,)`` (index into ``files``), ``frame``, ``label``

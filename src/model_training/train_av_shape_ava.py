@@ -36,7 +36,7 @@ import numpy as np
 
 from asd4hri.av import FRAME_AUDIO_CEPS, FRAME_AUDIO_DIMS, frame_audio_features, load_audio
 
-from .finetune_causal_shape_ava import MAX_GAP, TrackCrops, split_videos
+from .finetune_causal_shape_ava import MAX_GAP, TrackCrops, npz_features, split_videos
 
 ENERGY = np.arange(0, FRAME_AUDIO_DIMS, FRAME_AUDIO_CEPS)    # log-energy column of each row
 
@@ -108,7 +108,7 @@ def load_av_tracks(files, feature_type, audio_dir, normalization='max'):
         files: Landmark ``.npz`` files.
         feature_type: 'LipShape' (points 48-67) or 'FaceShape' (all 68).
         audio_dir: Folder of ``cache_audio``.
-        normalization: See ``asd4hri.models.shape_features``.
+        normalization: See ``finetune_causal_shape_ava.npz_features``.
 
     Returns:
         tuple: ``(tracks, videos)``. ``tracks``: ``(x, a, y, video, frames)`` per track:
@@ -117,7 +117,6 @@ def load_av_tracks(files, feature_type, audio_dir, normalization='max'):
         its video frame indices. ``videos``: ``(frames, features)`` of the whole audio of
         each video, for mismatched audio from the same recording.
     """
-    from asd4hri.models import shape_features
     tracks, videos = [], []
     for path in files:
         d = np.load(path)
@@ -125,7 +124,7 @@ def load_av_tracks(files, feature_type, audio_dir, normalization='max'):
         videos.append((audio['frame'], audio['features']))
         lookup = np.searchsorted(audio['frame'], d['frame'])
         a_all = audio['features'][lookup]
-        x_all = shape_features(d['landmarks'], feature_type, normalization)
+        x_all = npz_features(d, feature_type, normalization)
         for entity in np.unique(d['entity']):
             rows = np.flatnonzero(d['entity'] == entity)
             rows = rows[np.argsort(d['frame'][rows], kind='stable')]
@@ -307,8 +306,8 @@ def main():
                    help='frames of the other stream each frame attends to (cross-attention)')
     p.add_argument('--lstm_dims', type=int, default=32,
                    help='LSTM units; the same as the visual model unless --from_scratch')
-    p.add_argument('--normalization', choices=['max', 'roll', 'distance'], default='max',
-                   help='landmark normalisation (asd4hri.models.shape_features)')
+    p.add_argument('--normalization', default='max',
+                   help='landmark normalisation (finetune_causal_shape_ava.npz_features)')
     p.add_argument('--visual', help='.keras visual causal model to start from (default: the '
                                     'released <Lip|Face>ShapeCausal_ava)')
     p.add_argument('--from_scratch', action='store_true',

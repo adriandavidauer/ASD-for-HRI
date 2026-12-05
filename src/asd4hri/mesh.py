@@ -30,45 +30,188 @@ LEFT_EYE, RIGHT_EYE = 33, 263          # outer eye corners, for the roll of the 
 INPUT_SIDE = 256
 MODEL_FILE = 'face_landmarks_detector.tflite'
 MODEL_SHA256 = 'c7d54204ce0448474c7f3fa9af494787c0965cbdd6f20fc72867e43046bd43d5'
+GEOMETRY_FILE = 'geometry_pipeline_metadata_landmarks.binarypb'
+GEOMETRY_SHA256 = 'bdbcda96dfcb7da883da124aaa2c55dee49770d934f0fcc71747f8c21bdc75b4'
+# rigid points for the head pose: eye corners, nose bridge and tip, forehead, temples
+FRONTAL_ANCHORS = [33, 133, 362, 263, 168, 6, 197, 195, 4, 10, 151, 9, 234, 454]
+# MediaPipe's lip contours (outer, then inner) and the jaw line
+MESH_LIPS40 = [61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37,
+               39, 40, 185, 78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 415, 310, 311,
+               312, 13, 82, 81, 80, 191]
+MESH_JAW = [132, 58, 172, 136, 150, 149, 176, 148, 152, 377, 400, 378, 379, 365, 397, 288, 361,
+            199, 175]
+MESH_POINT_SETS = {'lips20': MESH_LIPS, 'lips40': MESH_LIPS40, 'lips_jaw': MESH_LIPS40 + MESH_JAW}
 TASK_URL = ('https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/'
             'float16/1/face_landmarker.task')
 
 
+def _task_file(name, sha256, models_dir=None):
+    """A file of MediaPipe's face landmarker task, downloaded and hash-checked if missing.
+
+    The ``.task`` file is a zip archive; only the requested member is kept.
+
+    Args:
+        name: Member of the archive.
+        sha256: Its expected SHA-256.
+        models_dir: Folder of the model files; None for ``src/models``.
+
+    Returns:
+        pathlib.Path: The file.
+
+    Raises:
+        RuntimeError: If the downloaded file does not have the expected hash.
+    """
+    folder = Path(models_dir) if models_dir else Path(__file__).absolute().parent.parent / 'models'
+    path = folder / name
+    if path.is_file():
+        return path
+    folder.mkdir(parents=True, exist_ok=True)
+    task = folder / f'face_landmarker.task.{name}.part'
+    urllib.request.urlretrieve(TASK_URL, task)
+    try:
+        with zipfile.ZipFile(task) as archive:
+            data = archive.read(name)
+    finally:
+        task.unlink(missing_ok=True)
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != sha256:
+        raise RuntimeError(f'{name} from {TASK_URL} has SHA-256 {digest}, expected {sha256}')
+    tmp = path.with_suffix('.part')
+    tmp.write_bytes(data)
+    tmp.replace(path)
+    return path
+
+
 def mesh_model_path(models_dir=None):
     """Path of the face landmark network, downloaded from MediaPipe's model storage if missing.
-
-    The ``.task`` file is a zip archive; only ``face_landmarks_detector.tflite`` is kept, and
-    its SHA-256 is checked.
 
     Args:
         models_dir: Folder of the model files; None for ``src/models``.
 
     Returns:
         pathlib.Path: The ``.tflite`` file.
+    """
+    return _task_file(MODEL_FILE, MODEL_SHA256, models_dir)
+
+
+def _varint(data, i):
+    """Decode a protobuf varint.
+
+    Returns:
+        tuple: ``(value, next index)``.
+    """
+    value = shift = 0
+    while True:
+        byte = data[i]
+        i += 1
+        value |= (byte & 127) << shift
+        shift += 7
+        if byte < 128:
+            return value, i
+
+
+def canonical_face(models_dir=None):
+    """MediaPipe's canonical face mesh, in image axes (x right, y down, z away from the camera).
+
+    Read from the vertex buffer (x, y, z, u, v per vertex, in cm) of the geometry pipeline
+    metadata in the task file.
+
+    Args:
+        models_dir: Folder of the model files; None for ``src/models``.
+
+    Returns:
+        numpy.ndarray: ``(468, 3)`` float32.
+    """
+    import struct
+    data = _task_file(GEOMETRY_FILE, GEOMETRY_SHA256, models_dir).read_bytes()
+    _, i = _varint(data, 0)                       # field 1: the canonical mesh message
+    size, i = _varint(data, i)
+    mesh, j, values = data[i:i + size], 0, []
+    while j < len(mesh):
+        key, j = _varint(mesh, j)
+        field, wire = key >> 3, key & 7
+        if wire == 0:
+            _, j = _varint(mesh, j)
+        elif wire == 5:
+            if field == 3:                        # vertex_buffer, unpacked floats
+                values.append(struct.unpack('<f', mesh[j:j + 4])[0])
+            j += 4
+        elif wire == 2:
+            n, j = _varint(mesh, j)
+            if field == 3:                        # vertex_buffer, packed floats
+                values.extend(struct.unpack(f'<{n // 4}f', mesh[j:j + n]))
+            j += n
+        else:
+            j += 8
+    vertices = np.asarray(values, np.float32).reshape(-1, 5)[:, :3]
+    return vertices * np.array([1, -1, -1], np.float32)
+
+
+def frontalize(mesh, canonical):
+    """Remove the head pose: align every mesh to the canonical face (rotation, scale, shift).
+
+    Fits a similarity transform per frame on the rigid points ``FRONTAL_ANCHORS`` (Kabsch) and
+    applies it to all points, so the result is in the canonical face's frame and units (cm).
+
+    Args:
+        mesh: ``(N, 478, 3)`` or ``(478, 3)`` meshes (x, y and depth in image pixels).
+        canonical: From ``canonical_face``.
+
+    Returns:
+        numpy.ndarray: Aligned meshes of the same shape, float32.
+    """
+    single = np.ndim(mesh) == 2
+    m = np.asarray(mesh, np.float64)[None] if single else np.asarray(mesh, np.float64)
+    target = np.asarray(canonical, np.float64)[FRONTAL_ANCHORS]
+    target = target - target.mean(0)
+    src = m[:, FRONTAL_ANCHORS]
+    src_mean = src.mean(1, keepdims=True)
+    src = src - src_mean
+    u, sv, vt = np.linalg.svd(np.einsum('npi,pj->nij', src, target))
+    d = np.sign(np.linalg.det(u @ vt))
+    flip = np.ones((len(m), 3))
+    flip[:, 2] = d
+    rot = u @ (flip[:, :, None] * vt)                       # (N, 3, 3): src -> target
+    scale = (sv * flip).sum(1) / (src ** 2).sum((1, 2))
+    out = np.einsum('npi,nij->npj', m - src_mean, rot) * scale[:, None, None]
+    out = out.astype(np.float32)
+    return out[0] if single else out
+
+
+def mesh_features(mesh, points='lips20', normalization='frontal', canonical=None):
+    """Per-frame model features from whole meshes.
+
+    Args:
+        mesh: ``(N, 478, 3)`` meshes (``MeshLipTracker.full``).
+        points: Key of ``MESH_POINT_SETS``.
+        normalization: 'frontal' (x, y after ``frontalize``, centred on the lips), 'frontal3d'
+            (x, y, z) or one of ``asd4hri.models.NORMALIZATIONS`` on the image x, y.
+        canonical: From ``canonical_face``; None to load it.
+
+    Returns:
+        numpy.ndarray: ``(N, len(points), 2 or 3)`` float32.
 
     Raises:
-        RuntimeError: If the downloaded network does not have the expected hash.
+        ValueError: For an unknown point set or normalisation.
     """
-    folder = Path(models_dir) if models_dir else Path(__file__).absolute().parent.parent / 'models'
-    path = folder / MODEL_FILE
-    if path.is_file():
-        return path
-    folder.mkdir(parents=True, exist_ok=True)
-    task = folder / 'face_landmarker.task.part'
-    urllib.request.urlretrieve(TASK_URL, task)
-    try:
-        with zipfile.ZipFile(task) as archive:
-            data = archive.read(MODEL_FILE)
-    finally:
-        task.unlink(missing_ok=True)
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != MODEL_SHA256:
-        raise RuntimeError(f'{MODEL_FILE} from {TASK_URL} has SHA-256 {digest}, '
-                           f'expected {MODEL_SHA256}')
-    tmp = path.with_suffix('.part')
-    tmp.write_bytes(data)
-    tmp.replace(path)
-    return path
+    from .models import NORMALIZATIONS, shape_features
+    if points not in MESH_POINT_SETS:
+        raise ValueError(f'points must be one of {list(MESH_POINT_SETS)}, not {points!r}')
+    idx = MESH_POINT_SETS[points]
+    mesh = np.asarray(mesh, np.float32)
+    if normalization in ('frontal', 'frontal3d'):
+        aligned = frontalize(mesh, canonical_face() if canonical is None else canonical)
+        lips = aligned[:, MESH_LIPS]
+        x = aligned[:, idx] - lips.mean(1, keepdims=True)
+        return x if normalization == 'frontal3d' else x[..., :2].copy()
+    if normalization not in NORMALIZATIONS:
+        raise ValueError(f'unknown normalization {normalization!r}')
+    if points == 'lips20':
+        return shape_features(mesh[:, idx, :2], 'LipShape', normalization)
+    if normalization != 'max':
+        raise ValueError(f"point set {points!r} only supports 'max' or 'frontal*'")
+    from .models import normalize_shape_frames
+    return normalize_shape_frames(mesh[:, idx, :2])
 
 
 def _interpreter(model_path, num_threads):

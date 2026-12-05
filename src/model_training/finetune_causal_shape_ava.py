@@ -29,13 +29,38 @@ LIP = slice(48, 68)
 MAX_GAP = 5          # a gap of more frames ends a track (the pipeline's max_consecutive_empty)
 
 
+def npz_features(d, feature_type, normalization='max'):
+    """Per-row model features of a landmark file.
+
+    Args:
+        d: Loaded ``.npz`` of ``extract_ava_landmarks``.
+        feature_type: 'LipShape' or 'FaceShape'.
+        normalization: One of ``asd4hri.models.NORMALIZATIONS`` on the stored landmarks, or
+            ``<normalization>[:<points>]`` on the whole mesh (``--method mesh_full``), see
+            ``asd4hri.mesh.mesh_features``: e.g. 'frontal', 'frontal3d:lips40', 'max:lips_jaw'.
+
+    Returns:
+        numpy.ndarray: ``(N, points, 2 or 3)`` float32.
+
+    Raises:
+        ValueError: For a mesh normalisation on a file without the whole mesh.
+    """
+    norm, _, points = normalization.partition(':')
+    if not points and norm in NORMALIZATIONS:
+        return shape_features(d['landmarks'], feature_type, norm)
+    if 'mesh' not in d:
+        raise ValueError(f'{normalization!r} needs the whole mesh (--method mesh_full)')
+    from asd4hri.mesh import mesh_features
+    return mesh_features(d['mesh'], points or 'lips20', norm)
+
+
 def load_tracks(files, feature_type, normalization='max'):
     """Split the extracted rows of some videos into per-entity tracks.
 
     Args:
         files: ``.npz`` files of ``extract_ava_landmarks``.
         feature_type: 'LipShape' (points 48-67) or 'FaceShape' (all 68).
-        normalization: See ``asd4hri.models.shape_features``.
+        normalization: See ``npz_features``.
 
     Returns:
         list: ``(x, y)`` per track: normalised landmarks ``(T, landmarks, 2)`` float32 and
@@ -44,7 +69,7 @@ def load_tracks(files, feature_type, normalization='max'):
     tracks = []
     for path in files:
         d = np.load(path)
-        x_all = shape_features(d['landmarks'], feature_type, normalization)
+        x_all = npz_features(d, feature_type, normalization)
         for entity in np.unique(d['entity']):
             rows = np.flatnonzero(d['entity'] == entity)
             rows = rows[np.argsort(d['frame'][rows], kind='stable')]
@@ -182,8 +207,8 @@ def main():
     p.add_argument('--lr', type=float, default=3e-4)
     p.add_argument('--from_scratch', action='store_true')
     p.add_argument('--lstm_dims', type=int, default=32, help='LSTM units (with --from_scratch)')
-    p.add_argument('--normalization', choices=NORMALIZATIONS, default='max',
-                   help="landmark normalisation; other than 'max' needs --from_scratch")
+    p.add_argument('--normalization', default='max',
+                   help="landmark normalisation (npz_features); other than 'max' needs --from_scratch")
     p.add_argument('-s', '--seed', type=int, default=42)
     args = p.parse_args()
 

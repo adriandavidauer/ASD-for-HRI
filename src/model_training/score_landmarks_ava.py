@@ -30,7 +30,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from .finetune_causal_shape_ava import MAX_GAP
+from .finetune_causal_shape_ava import MAX_GAP, npz_features
 
 
 def load_video_tracks(npz, feature_type, audio_npz=None, normalization='max'):
@@ -40,15 +40,14 @@ def load_video_tracks(npz, feature_type, audio_npz=None, normalization='max'):
         npz: Landmark ``.npz`` of ``extract_ava_landmarks``.
         feature_type: 'LipShape' or 'FaceShape'.
         audio_npz: Cached audio features of the video, or None for visual models.
-        normalization: See ``asd4hri.models.shape_features``.
+        normalization: See ``finetune_causal_shape_ava.npz_features``.
 
     Returns:
         list: ``(x, a, keys)`` per track: normalised landmarks ``(T, landmarks, 2)``, audio
         features ``(T, dims)`` or None, and the ``(timestamp, entity)`` of each row.
     """
-    from asd4hri.models import shape_features
     d = np.load(npz)
-    x_all = shape_features(d['landmarks'], feature_type, normalization)
+    x_all = npz_features(d, feature_type, normalization)
     a_all = None
     if audio_npz is not None:
         audio = np.load(audio_npz)
@@ -155,7 +154,7 @@ def score_model(model, feature_type, files, audio_dir, gt, speech=None, normaliz
         audio_dir: Cached audio features (needed for audio-visual models).
         gt: From ``read_ground_truth``.
         speech: Per GT row speech probability (``vad_speech``), or None.
-        normalization: See ``asd4hri.models.shape_features``.
+        normalization: See ``finetune_causal_shape_ava.npz_features``.
         dump: ``.csv.gz`` file for the GT rows with ``score`` (and ``speech``), or None.
 
     Returns:
@@ -199,7 +198,7 @@ def main():
                    help='architecture names (e.g. LipShapeCausal_ava) or .keras paths')
     p.add_argument('-o', '--out', help='JSON file for the results')
     p.add_argument('--normalization', default='max',
-                   help='landmark normalisation of all models (asd4hri.models.shape_features)')
+                   help='landmark normalisation of all models (finetune_causal_shape_ava.npz_features)')
     p.add_argument('--vad_dir', help='also score with the Silero audio gate; VAD cache folder')
     p.add_argument('--dump_dir', help='save the scored GT rows of each model (<model>.csv.gz)')
     p.add_argument('--workers', type=int, default=8)
