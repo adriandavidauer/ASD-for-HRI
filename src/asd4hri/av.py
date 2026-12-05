@@ -136,6 +136,103 @@ def mfcc_window(audio, start_s, num_frames, fps, sample_rate=16000):
     return feats[:rows].astype(np.float32)
 
 
+# audio input of the audio-visual landmark models (#139): 4 MFCC rows of 13 per video frame
+FRAME_AUDIO_ROWS = 4
+FRAME_AUDIO_CEPS = 13
+FRAME_AUDIO_DIMS = FRAME_AUDIO_ROWS * FRAME_AUDIO_CEPS
+
+
+def frame_audio_features(audio, timestamp, fps, sample_rate=16000):
+    """Audio features of one video frame for the audio-visual landmark models (#139).
+
+    Strictly causal: 4 MFCC rows (window 25 ms, step 10 ms, both scaled by ``25 / fps`` as in
+    ``mfcc_window``) over the audio that **ends** at ``timestamp``, so a live pipeline has all of
+    it when the frame arrives. Audio before the start or after the end of the track counts as
+    silence (zeros).
+
+    Args:
+        audio: int16 samples at ``sample_rate``.
+        timestamp: Time of the frame in seconds.
+        fps: Video frame rate.
+        sample_rate: Audio sample rate.
+
+    Returns:
+        numpy.ndarray: ``(FRAME_AUDIO_DIMS,)`` float32, the 4 rows one after the other.
+    """
+    mfcc = _frame_mfcc(fps, sample_rate)
+    end = int(round(timestamp * sample_rate))
+    n = mfcc.length
+    segment = np.zeros(n, dtype=np.float64)
+    lo, hi = max(0, end - n), min(len(audio), end)
+    if hi > lo:
+        segment[lo - (end - n):hi - (end - n)] = audio[lo:hi]
+    return mfcc(segment)
+
+
+class _FrameMFCC:
+    """``python_speech_features.mfcc`` for one fixed segment length, with cached matrices.
+
+    Same steps and defaults (pre-emphasis 0.97, rectangular window, 26 mel filters, DCT-II,
+    lifter 22, log energy as the first coefficient), so it gives the same numbers, ~10x faster
+    because the filterbank and the DCT are built once (#139).
+
+    Args:
+        fps: Video frame rate (scales window and step by ``25 / fps``).
+        sample_rate: Audio sample rate.
+    """
+
+    def __init__(self, fps, sample_rate):
+        """Build the frame indices, the mel filterbank, the DCT and the lifter."""
+        from python_speech_features import get_filterbanks
+        from scipy.fftpack import dct
+        scale = 25 / fps
+        self.winlen = int(round(0.025 * scale * sample_rate))
+        self.step = int(round(0.010 * scale * sample_rate))
+        self.length = self.winlen + (FRAME_AUDIO_ROWS - 1) * self.step
+        self.nfft = 512
+        while self.nfft < self.winlen:
+            self.nfft *= 2
+        self.index = (np.arange(FRAME_AUDIO_ROWS)[:, None] * self.step
+                      + np.arange(self.winlen)[None, :])
+        self.fbank = get_filterbanks(26, self.nfft, sample_rate, 0, sample_rate / 2).T
+        n = np.arange(FRAME_AUDIO_CEPS)
+        lifter = 1 + (22 / 2) * np.sin(np.pi * n / 22)
+        self.dct = dct(np.eye(26), type=2, axis=1, norm='ortho')[:, :FRAME_AUDIO_CEPS] * lifter
+
+    def __call__(self, segment):
+        """MFCCs of one segment of ``length`` samples.
+
+        Args:
+            segment: float64 samples.
+
+        Returns:
+            numpy.ndarray: ``(FRAME_AUDIO_DIMS,)`` float32.
+        """
+        x = np.append(segment[0], segment[1:] - 0.97 * segment[:-1])
+        frames = x[self.index]
+        power = np.abs(np.fft.rfft(frames, self.nfft)) ** 2 / self.nfft
+        eps = np.finfo(float).eps
+        energy = np.maximum(power.sum(axis=1), eps)
+        feats = np.log(np.maximum(power @ self.fbank, eps)) @ self.dct
+        feats[:, 0] = np.log(energy)
+        return feats.reshape(-1).astype(np.float32)
+
+
+_FRAME_MFCC = {}
+
+
+def _frame_mfcc(fps, sample_rate):
+    """The cached ``_FrameMFCC`` of a frame rate.
+
+    Returns:
+        _FrameMFCC: The feature extractor.
+    """
+    key = (round(float(fps), 6), sample_rate)
+    if key not in _FRAME_MFCC:
+        _FRAME_MFCC[key] = _FrameMFCC(fps, sample_rate)
+    return _FRAME_MFCC[key]
+
+
 # ── faces ────────────────────────────────────────────────────────────────────
 
 def face_crop(image, box):

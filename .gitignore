@@ -233,3 +233,4 @@ pretrain_TalkSet.model
 
 # model weights downloaded at runtime (asd4hri.av)
 src/models/*.model
+src/models/*.tflite

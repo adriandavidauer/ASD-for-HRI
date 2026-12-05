@@ -29,9 +29,10 @@ LOGGER = logging.getLogger('rescore')
 # settings that make two runs the same configuration, apart from their boxes
 CONFIG_KEYS = ('dataset', 'split', 'architecture', 'stride', 'av_window', 'audio_fallback',
                'audio', 'causal_mode', 'window', 'shape_passes', 'shape_start_box',
-               'audio_gate', 'gate_mode')
+               'audio_gate', 'gate_mode', 'landmarks', 'shape_normalization', 'scene_head')
 CONFIG_DEFAULTS = {'shape_passes': 1, 'shape_start_box': 'none', 'audio_gate': 'none',
-                   'gate_mode': 'product'}
+                   'gate_mode': 'product', 'landmarks': 'dlib', 'shape_normalization': 'max',
+                   'scene_head': None}
 # left out of the configuration when no GT-box run matches exactly (detector_cost)
 LOOSE_KEYS = ('shape_start_box',)
 # what a run's summary.json keeps from its own run (the metrics are recomputed)
