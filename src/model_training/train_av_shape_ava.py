@@ -280,7 +280,8 @@ def main():
     """Train, keep the best model by held-out per-frame AP, write a JSON report.
 
     Raises:
-        SystemExit: For --lstm_dims other than 32 without --from_scratch.
+        SystemExit: If --lstm_dims differs from the LSTM units of the visual model it starts
+            from (without --from_scratch).
     """
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('landmark_dir', help='folder with the .npz files of extract_ava_landmarks')
@@ -305,7 +306,7 @@ def main():
     p.add_argument('--attn_span', type=int, default=10,
                    help='frames of the other stream each frame attends to (cross-attention)')
     p.add_argument('--lstm_dims', type=int, default=32,
-                   help='LSTM units; other than 32 needs --from_scratch')
+                   help='LSTM units; the same as the visual model unless --from_scratch')
     p.add_argument('--normalization', choices=['max', 'roll', 'distance'], default='max',
                    help='landmark normalisation (asd4hri.models.shape_features)')
     p.add_argument('--visual', help='.keras visual causal model to start from (default: the '
@@ -349,18 +350,22 @@ def main():
           f'{len(val)} tracks', flush=True)
 
     train_audio = np.concatenate([t[1] for t in train])
-    if args.lstm_dims != 32 and not args.from_scratch:
-        raise SystemExit('--lstm_dims other than 32 needs --from_scratch (the visual model has 32)')
-    model = buildCausalAVFeatureLSTM(num_landmarks, FRAME_AUDIO_DIMS, args.audio_embed,
-                                     lstm_dims=args.lstm_dims, point_dims=train[0][0].shape[-1],
-                                     audio_mean=train_audio.mean(0), audio_var=train_audio.var(0),
-                                     fusion=args.fusion, attn_units=args.attn_units,
-                                     heads=args.heads, span=args.attn_span)
+    visual = None
     if not args.from_scratch:
         if args.visual:
             visual = keras.models.load_model(args.visual)
         else:
             visual, _ = load_vvad_classifier(f'{args.feature_type}Causal_ava')
+        units = visual.get_layer('lstm').units
+        if args.lstm_dims != units:
+            raise SystemExit(f'--lstm_dims {args.lstm_dims} differs from the visual model '
+                             f'({units}); use --lstm_dims {units} or --from_scratch')
+    model = buildCausalAVFeatureLSTM(num_landmarks, FRAME_AUDIO_DIMS, args.audio_embed,
+                                     lstm_dims=args.lstm_dims, point_dims=train[0][0].shape[-1],
+                                     audio_mean=train_audio.mean(0), audio_var=train_audio.var(0),
+                                     fusion=args.fusion, attn_units=args.attn_units,
+                                     heads=args.heads, span=args.attn_span)
+    if visual is not None:
         init_av_from_visual(model, visual)
     model.compile(loss='binary_crossentropy', optimizer=keras.optimizers.Adam(args.lr),
                   metrics=['accuracy'])

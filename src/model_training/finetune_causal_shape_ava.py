@@ -181,6 +181,7 @@ def main():
     p.add_argument('--max_len', type=int, default=256)
     p.add_argument('--lr', type=float, default=3e-4)
     p.add_argument('--from_scratch', action='store_true')
+    p.add_argument('--lstm_dims', type=int, default=32, help='LSTM units (with --from_scratch)')
     p.add_argument('--normalization', choices=NORMALIZATIONS, default='max',
                    help="landmark normalisation; other than 'max' needs --from_scratch")
     p.add_argument('-s', '--seed', type=int, default=42)
@@ -209,7 +210,8 @@ def main():
           f'{len(val)} tracks', flush=True)
 
     if args.from_scratch:
-        model = buildCausalFeatureLSTM(num_landmarks, point_dims=train[0][0].shape[-1])
+        model = buildCausalFeatureLSTM(num_landmarks, lstm_dims=args.lstm_dims,
+                                       point_dims=train[0][0].shape[-1])
     else:
         model, _ = load_vvad_classifier(name)
     model.compile(loss='binary_crossentropy', optimizer=keras.optimizers.Adam(args.lr),
