@@ -599,7 +599,17 @@ class SceneHead:
             numpy.ndarray: ``(n,)`` speaking probabilities.
         """
         n = len(states)
-        x = scene_features(states, np.zeros(n), np.zeros(n))
+        return self.rows(scene_features(states, np.zeros(n), np.zeros(n)))
+
+    def rows(self, x):
+        """Scores of precomputed ``scene_features`` rows.
+
+        Args:
+            x: ``(N, dims)`` scene features.
+
+        Returns:
+            numpy.ndarray: ``(N,)`` speaking probabilities.
+        """
         for kind, a, b in self.layers:
             if kind == 'norm':
                 x = (x - a) / b

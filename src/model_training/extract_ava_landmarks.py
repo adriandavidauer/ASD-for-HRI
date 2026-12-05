@@ -143,7 +143,9 @@ def extract_video(video_path, csv_path, out_path, passes=1, method='dlib'):
         csv_path: Its annotation CSV.
         out_path: The ``.npz`` to write.
         passes: dlib passes per face (``GetShapeFeatures``).
-        method: 'dlib' (68 points, int16) or 'mesh' (20 lip points, float32, see module doc).
+        method: 'dlib' (68 points, int16), 'mesh' (20 lip points, float32, see module doc) or
+            'mesh_full' (as 'mesh', plus the whole mesh ``(478, 3)`` per face in ``mesh``:
+            x, y and depth in image pixels).
 
     Returns:
         int: Number of extracted faces.
@@ -163,10 +165,11 @@ def extract_video(video_path, csv_path, out_path, passes=1, method='dlib'):
     first, last = index.timestamps[0], index.timestamps[-1]
     cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(first * fps) - 2))
     frame_idx = int(cap.get(cv2.CAP_PROP_POS_FRAMES))
-    mesh = method == 'mesh'
+    mesh = method in ('mesh', 'mesh_full')
+    full = method == 'mesh_full'
     face = MeshLips() if mesh else FaceLandmarks(passes)
     rows = {k: [] for k in ('entity', 'timestamp', 'frame', 'landmarks', 'label', 'size',
-                            'presence')}
+                            'presence', 'mesh')}
     try:
         while frame_idx / fps <= last + 0.5 / fps:
             ok, frame = cap.read()
@@ -189,6 +192,8 @@ def extract_video(video_path, csv_path, out_path, passes=1, method='dlib'):
                     rows['landmarks'].append(np.asarray(p, dtype=np.float32 if mesh
                                                         else np.int16))
                     rows['presence'].append(prob)
+                    if full:
+                        rows['mesh'].append(face.tracker.full[i])
                     rows['label'].append(labels[(gt_ts, ids[i])])
                     rows['size'].append(s)
             frame_idx += 1
@@ -197,6 +202,8 @@ def extract_video(video_path, csv_path, out_path, passes=1, method='dlib'):
     n = len(rows['entity'])
     shape = (0, 20, 2) if mesh else (0, 68, 2)
     extra = {'presence': np.array(rows['presence'], np.float32), 'method': 'mesh'} if mesh else {}
+    if full:
+        extra['mesh'] = np.array(rows['mesh'], np.float32).reshape(-1, 478, 3)
     np.savez_compressed(
         out_path, entity=np.array(rows['entity'], dtype=str),
         timestamp=np.array(rows['timestamp'], dtype=np.float64),
@@ -256,8 +263,9 @@ def main():
     p.add_argument('--workers', type=int, default=8)
     p.add_argument('--passes', type=int, default=2,
                    help='dlib passes per face (2: refit on the landmark box, see #92)')
-    p.add_argument('--method', choices=['dlib', 'mesh'], default='dlib',
-                   help="'mesh': MediaPipe face mesh lip points (#139)")
+    p.add_argument('--method', choices=['dlib', 'mesh', 'mesh_full'], default='dlib',
+                   help="'mesh': MediaPipe face mesh lip points (#139); 'mesh_full': also the "
+                        'whole 3D mesh')
     args = p.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(message)s')
     Path(args.out_dir).mkdir(parents=True, exist_ok=True)

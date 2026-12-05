@@ -106,6 +106,7 @@ class FaceMeshLandmarks:
         outputs = {d['name']: d['index'] for d in self.interpreter.get_output_details()}
         self.points_out, self.presence_out = outputs['Identity'], outputs['Identity_1']
         self.margin, self.refinements = margin, refinements
+        self.last_z = None          # (478,) depth of the last pass, in image pixels
 
     def _run(self, image, roi_to_image):
         """Run the network on one ROI.
@@ -116,7 +117,7 @@ class FaceMeshLandmarks:
 
         Returns:
             tuple: ``(points, presence)``: ``(478, 2)`` image coordinates and the face presence
-            logit.
+            logit. The depth of the points goes to ``self.last_z``.
         """
         import cv2
         to_roi = cv2.invertAffineTransform(roi_to_image)
@@ -124,7 +125,10 @@ class FaceMeshLandmarks:
                              borderMode=cv2.BORDER_CONSTANT)
         self.interpreter.set_tensor(self.input, (roi.astype(np.float32) / 255.0)[None])
         self.interpreter.invoke()
-        points = self.interpreter.get_tensor(self.points_out).reshape(-1, 3)[:, :2]
+        points = self.interpreter.get_tensor(self.points_out).reshape(-1, 3)
+        scale = np.sqrt(abs(np.linalg.det(roi_to_image[:, :2])))
+        self.last_z = (points[:, 2] * scale).astype(np.float32)
+        points = points[:, :2]
         presence = float(self.interpreter.get_tensor(self.presence_out).reshape(-1)[0])
         return points @ roi_to_image[:, :2].T + roi_to_image[:, 2], presence
 
@@ -212,6 +216,7 @@ class MeshLipTracker:
         self.mesh = FaceMeshLandmarks() if mesh is None else mesh
         self.max_gap = max_gap
         self.tracks = {}                    # key -> (frame, 478 points)
+        self.full = []                      # per box of the last call: (478, 3) mesh or None
 
     @staticmethod
     def inside(points, box, slack=0.25):
@@ -242,10 +247,12 @@ class MeshLipTracker:
         Returns:
             tuple: ``(lips, presence)``: ``(20, 2)`` float32 points per box (None for a box
             smaller than 2 pixels) and the face presence probability per box (0 for None).
+            The full meshes (``(478, 3)``: x, y and depth in image pixels) are in ``self.full``.
         """
-        lips, presence = [], []
+        lips, presence, self.full = [], [], []
         for i, (x0, y0, x1, y1) in enumerate(boxes):
             if x1 - x0 < 2 or y1 - y0 < 2:
+                self.full.append(None)
                 lips.append(None)
                 presence.append(0.0)
                 continue
@@ -260,6 +267,7 @@ class MeshLipTracker:
                 points, prob = self.mesh(image, (x0, y0, x1, y1))
             if key is not None:
                 self.tracks[key] = (frame, points)
+            self.full.append(np.concatenate([points, self.mesh.last_z[:, None]], axis=1))
             lips.append(points[MESH_LIPS])
             presence.append(prob)
         return lips, presence
